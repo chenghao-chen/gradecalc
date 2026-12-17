@@ -120,7 +120,7 @@ class _Translator:
         if op is ast.Mod:
             return f"MOD({a},{b})", _ATOM
         if op is ast.FloorDiv:
-            return f"INT({a}/{b})" if pa >= _MUL and pb == _ATOM else f"INT(({a})/({b}))", _ATOM
+            return (f"INT(ROUND({a}/{b},9))" if pa >= _MUL and pb == _ATOM else f"INT(ROUND(({a})/({b}),9))"), _ATOM
         if op is ast.Pow:
             # Excel's ^ groups left to right and binds looser than a leading minus, so bracket both sides.
             return f"{a if pa == _ATOM else '(' + a + ')'}^{b if pb == _ATOM else '(' + b + ')'}", _POW
@@ -138,7 +138,7 @@ class _Translator:
         def each():
             return [self.ex(a, row, on_calc)[0] for a in args]
 
-        simple = {"max": "MAX", "min": "MIN", "sum": "SUM", "mean": "AVERAGE", "abs": "ABS", "floor": "INT"}
+        simple = {"max": "MAX", "min": "MIN", "sum": "SUM", "mean": "AVERAGE", "abs": "ABS"}
         if name in simple:
             return f"{simple[name]}({','.join(each())})"
         if name == "round":
@@ -146,8 +146,11 @@ class _Translator:
             d = vals[1] if len(vals) > 1 else "0"
             # The inner ROUND clears float noise first, exactly as the app does (84.45 stored as 84.4499999...).
             return f"ROUND(ROUND({vals[0]},{int(d) + 6 if d.lstrip('-').isdigit() else f'({d})+6'}),{d})"
+        # ROUND(...,9) clears float noise first, exactly as the app does.
+        if name == "floor":
+            return f"INT(ROUND({each()[0]},9))"
         if name == "ceil":
-            return f"-INT(-({each()[0]}))"
+            return f"-INT(-ROUND({each()[0]},9))"
         if name == "clip":
             x, lo, hi = each()
             return f"MIN(MAX({x},{lo}),{hi})"

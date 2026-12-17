@@ -358,3 +358,10 @@ def test_unusual_uploads():
     # rows without an email are ignored; unicode names survive
     ds = ge.build_dataset(ge.load_gradescope(gs(["Zoë,Ñúñez,1,z@x.edu,70,100", "No,Email,2,,60,100"])))
     assert ds.students["First Name"].tolist() == ["Zoë"]
+
+
+def test_floor_ceil_ignore_float_noise():
+    # 0.1 * 3 * 100 is stored as 30.000000000000004 and 0.29 * 100 as 28.999999999999996
+    r = run("A = ceil(0.1 * 3 * 100)\nB = floor(0.29 * 100)\nC = (0.29 * 100) // 1")
+    assert float(np.atleast_1d(r.values["A"])[0]) == 30
+    assert float(np.atleast_1d(r.values["B"])[0]) == 29 and float(np.atleast_1d(r.values["C"])[0]) == 29

@@ -305,8 +305,9 @@ def _make_functions(n):
         "max": f_max, "min": f_min, "sum": f_sum, "mean": f_mean,
         "drop_lowest": f_drop_lowest, "round": f_round,
         "abs": lambda x: np.abs(_as_array(x, n)),
-        "floor": lambda x: np.floor(_as_array(x, n)),
-        "ceil": lambda x: np.ceil(_as_array(x, n)),
+        # Rounded to 9 decimals first to clear float noise, like round(): ceil(90.00000000000001) is 90.
+        "floor": lambda x: np.floor(np.round(_as_array(x, n), 9)),
+        "ceil": lambda x: np.ceil(np.round(_as_array(x, n), 9)),
         "clip": f_clip, "where": f_where,
         "class_mean": f_class_mean, "class_max": f_class_max,
     }
@@ -330,7 +331,7 @@ FUNCTION_NAMES = {"max", "min", "sum", "mean", "drop_lowest", "round", "abs", "f
 
 _BINOPS = {
     ast.Add: np.add, ast.Sub: np.subtract, ast.Mult: np.multiply, ast.Div: np.divide,
-    ast.Pow: np.power, ast.Mod: np.mod, ast.FloorDiv: np.floor_divide,
+    ast.Pow: np.power, ast.Mod: np.mod, ast.FloorDiv: lambda a, b: np.floor(np.round(np.true_divide(a, b), 9)),
     # & and | combine comparisons, e.g. where((Exam_1 > 50) & (Exam_2 > 50), 1, 0)
     ast.BitAnd: lambda a, b: np.logical_and(a, b).astype(float),
     ast.BitOr: lambda a, b: np.logical_or(a, b).astype(float),
