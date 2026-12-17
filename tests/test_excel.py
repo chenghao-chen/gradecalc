@@ -109,7 +109,7 @@ def test_every_number_is_a_reference():
     assert head[3] == "A (line 3)" and ws.cell(row=first, column=4).value == "='A (line 3)'!G3"
     ws, head, first = var_sheet(wb, "P")
     assert head[3:6] == ["Quiz_2", "Exam_1", "Quiz_1"]
-    assert head[6] == "A (line 13)" and ws.cell(row=first, column=8).value.startswith(f"=SUM(D{first}:F{first})-SUMPRODUCT(SMALL(")
+    assert head[6] == "A (line 13)" and ws.cell(row=first, column=8).value.startswith(f"=ROUND(SUM(D{first}:F{first})-SUMPRODUCT(SMALL(")
     log = [tuple(r) for r in wb["Settings & log"].iter_rows(values_only=True)]
     assert log[0][0] == "Settings" and log[1][:4] == ("Name", "Value", "Line", "Formula")
     assert log[2][:3] == ("K", 1, 1) and log[3][0] == "H" and str(log[3][1]).startswith("=2*'Settings & log'!$B$3")
@@ -221,7 +221,7 @@ def test_preset_report_recalculates(tmp_path, drop):
     get = lambda label: eg.cell(row=p[label].row, column=p[label].column + 1).value  # noqa: E731
     final = ge._round_half_up(res.values["Final_Grade"], 2)
     assert get("Average") == pytest.approx(final.mean()) and get("Median") == pytest.approx(np.median(final))
-    assert get("Students") == len(final)
+    assert get("Students") == len(final) and get("Std dev") == pytest.approx(np.std(final))
     assert get("Average GPA") == pytest.approx(np.mean([xr.letter_for(v)[2] for v in final]))
     assert sum(_hist_counts(eg, p["Stats of Final_Grade"])) == len(final)
     assert sum(_hist_counts(eg, p["Stats of Curved Grade"])) == len(final)

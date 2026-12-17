@@ -86,7 +86,7 @@ class _Translator:
             if isinstance(node.op, ast.UAdd):
                 return text, _ATOM
             return f"-{text}", _UNARY
-        if isinstance(node, ast.BinOp):
+        if isinstance(node, ast.BinOp) and not isinstance(node.op, (ast.BitAnd, ast.BitOr)):
             return self.binop(node, row, on_calc)
         if isinstance(node, ast.Compare) or (isinstance(node, ast.BinOp)
                                              and isinstance(node.op, (ast.BitAnd, ast.BitOr))):
@@ -143,7 +143,9 @@ class _Translator:
             return f"{simple[name]}({','.join(each())})"
         if name == "round":
             vals = each()
-            return f"ROUND({vals[0]},{vals[1] if len(vals) > 1 else 0})"
+            d = vals[1] if len(vals) > 1 else "0"
+            # The inner ROUND clears float noise first, exactly as the app does (84.45 stored as 84.4499999...).
+            return f"ROUND(ROUND({vals[0]},{int(d) + 6 if d.lstrip('-').isdigit() else f'({d})+6'}),{d})"
         if name == "ceil":
             return f"-INT(-({each()[0]}))"
         if name == "clip":
@@ -159,7 +161,7 @@ class _Translator:
                 raise Unsupported(f"{name} of an expression")
             rng = self.col_range_of(args[0].id, on_calc)
             # SUM/ROWS (not AVERAGE) so a blank uploaded score counts as 0, as in the app.
-            return f"SUM({rng})/ROWS({rng})" if name == "class_mean" else f"MAX({rng})"
+            return f"(SUM({rng})/ROWS({rng}))" if name == "class_mean" else f"MAX({rng})"
         if name == "drop_lowest":
             items = args[1:]
             if not all(isinstance(a, ast.Name) and self.loc.get(a.id, ("",))[0] == "col" for a in items):
@@ -174,10 +176,10 @@ class _Translator:
             if isinstance(k_node, ast.Constant):
                 k = int(k_node.value)
                 if k == 0:
-                    return f"SUM({rng})"
-                return f"SUM({rng})-SUMPRODUCT(SMALL({rng},{{{','.join(str(i) for i in range(1, k + 1))}}}))"
+                    return f"ROUND(SUM({rng}),9)"
+                return f"ROUND(SUM({rng})-SUMPRODUCT(SMALL({rng},{{{','.join(str(i) for i in range(1, k + 1))}}})),9)"
             k, _ = self.ex(k_node, row, on_calc)
-            return f'SUM({rng})-IF({k}=0,0,SUMPRODUCT(SMALL({rng},ROW(INDIRECT("1:"&{k})))))'
+            return f'ROUND(SUM({rng})-IF({k}=0,0,SUMPRODUCT(SMALL({rng},ROW(INDIRECT("1:"&{k}))))),9)'
         raise Unsupported(name)
 
 
@@ -604,6 +606,7 @@ def _curve_and_letters(wb, ws, n, headers, final_idx, final_name, final_vals, de
         ws.write_string(top_row, sc, title, section)
         rows = [("Average", f"AVERAGE({rng})", vals.mean() if vals.size else 0, two),
                 ("Median", f"MEDIAN({rng})", float(np.median(vals)) if vals.size else 0, two),
+                ("Std dev", f"STDEVP({rng})", float(np.std(vals)) if vals.size else 0, two),
                 ("Lowest", f"MIN({rng})", vals.min() if vals.size else 0, two),
                 ("Highest", f"MAX({rng})", vals.max() if vals.size else 0, two),
                 ("Students", f"COUNT({rng})", len(vals), None)]
@@ -696,8 +699,8 @@ def _curve_and_letters(wb, ws, n, headers, final_idx, final_name, final_vals, de
     cur_top = nxt
     stats_block(cur_top, "Stats of Curved Grade", curved_rng, fin_cur)
     gpa = (sum(letter_for(v)[2] for v in fin_cur if letter_for(v)) / len(fin_cur)) if fin_cur.size else 0
-    ws.write_string(cur_top + 7, sc, "Average GPA", bold)
-    ws.write_formula(cur_top + 7, sc + 1, f'=IFERROR(SUMPRODUCT({S},{points})/COUNT({curved_rng}),"")', two, float(gpa))
+    ws.write_string(cur_top + 8, sc, "Average GPA", bold)
+    ws.write_formula(cur_top + 8, sc + 1, f'=IFERROR(SUMPRODUCT({S},{points})/COUNT({curved_rng}),"")', two, float(gpa))
 
     for k, w in enumerate([14, 10, 2, 12, 10, 12, 8, 8, 2]):
         ws.set_column(sc + k, sc + k, w)

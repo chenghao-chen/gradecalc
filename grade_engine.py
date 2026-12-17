@@ -285,11 +285,15 @@ def _make_functions(n):
         k_i = int(k_f)
         if k_i >= len(a):
             raise ValueError(f"drop_lowest({k_i}, ...) would drop all {len(a)} items given")
-        return np.sort(_stack(a, n, "drop_lowest"), axis=0)[k_i:].sum(axis=0)
+        # Rounded to 9 decimals to clear float noise, so the app and the Excel version (which adds the
+        # items and takes off the smallest) give exactly the same number: 12.5, never 12.4999999999.
+        return np.round(np.sort(_stack(a, n, "drop_lowest"), axis=0)[k_i:].sum(axis=0), 9)
 
     def f_round(x, digits=0):
         if np.ndim(digits) != 0:
             raise ValueError("round(x, digits): digits must be a single number")
+        if not float(digits).is_integer() or not 0 <= digits <= 10:
+            raise ValueError("round(x, digits): digits must be a whole number from 0 to 10")
         return _round_half_up(x, digits)
 
     def f_clip(x, low, high): return np.clip(_as_array(x, n), low, high)
@@ -355,7 +359,20 @@ def _prepare(text: str) -> str:
 
 
 def run_formula(text: str, data: dict[str, np.ndarray], n: int) -> FormulaResult:
-    """Run a grading formula. `data` maps variable names to per-student arrays (blank = 0)."""
+    """Run a grading formula. `data` maps variable names to per-student arrays (blank = 0).
+    Every problem comes back as a FormulaError with a message for the user, never as a crash."""
+    try:
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            return _run_formula(text, data, n)
+    except FormulaError:
+        raise
+    except RecursionError:
+        raise FormulaError("This formula is nested too deeply; split it over several lines") from None
+    except (OverflowError, MemoryError, ValueError, TypeError) as e:
+        raise FormulaError(f"The formula couldn't be calculated ({e})") from None
+
+
+def _run_formula(text: str, data: dict[str, np.ndarray], n: int) -> FormulaResult:
     try:
         tree = ast.parse(_prepare(text), mode="exec")
     except SyntaxError as e:
@@ -480,6 +497,9 @@ def run_formula(text: str, data: dict[str, np.ndarray], n: int) -> FormulaResult
             value = ev(stmt.value)
             if np.ndim(value) == 0:
                 value = float(value)
+                if not math.isfinite(value):
+                    warnings.append(f"Line {line}: `{name}` is not a number (usually a division by zero "
+                                    "or a number too large).")
             else:
                 value = np.asarray(value, dtype=float)
                 bad = int((~np.isfinite(value)).sum())
@@ -705,6 +725,20 @@ def histogram(values: np.ndarray, width: int = 5) -> pd.DataFrame:
     counts[-1] += int((v == top).sum())  # a perfect score (e.g. exactly 100) goes in the last bar
     labels = [f"{e}–{e + width}" for e in edges]
     return pd.DataFrame({"Students": counts}, index=pd.Index(labels, name="Score range"))
+
+
+_CSV_FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
+
+
+def to_csv_bytes(df: pd.DataFrame) -> bytes:
+    """CSV for download. Text that starts like a formula (=, +, -, @) gets a leading ' so a spreadsheet
+    opening the file shows it as text instead of running it (CSV injection)."""
+    safe = df.copy()
+    for col in safe.columns:
+        if not pd.api.types.is_numeric_dtype(safe[col]):
+            safe[col] = safe[col].map(lambda v: "'" + v if isinstance(v, str) and v.startswith(_CSV_FORMULA_START)
+                                      else v)
+    return safe.to_csv(index=False).encode("utf-8-sig")
 
 
 def to_excel(df: pd.DataFrame) -> bytes:

@@ -306,3 +306,55 @@ def test_real_export_matches_independent_calculation():
     p = ge.run_formula(ge.PRESET_ECE50024, ge.formula_inputs(ds), len(ds.students))
     assert np.allclose(p.values["Final_Grade"], r.values["Final"])
     assert p.export[-1] == "Final_Grade" and not p.warnings
+
+
+# ---------- hostile and unusual input ----------
+def test_csv_download_neutralises_formula_text():
+    df = pd.DataFrame({"First Name": ['=HYPERLINK("http://x","y")', "+1", "-2", "@SUM(A1)", "Ann"],
+                       "SID": ["012", "013", "014", "015", "016"], "Final": [90.0, -5.0, 3.0, 4.0, 5.0]})
+    text = ge.to_csv_bytes(df).decode("utf-8-sig").splitlines()
+    assert text[1].startswith('"\'=HYPERLINK') and text[2].startswith("'+1") and text[3].startswith("'-2")
+    assert text[4].startswith("'@SUM") and text[5].startswith("Ann") and text[2].endswith(",-5.0")
+
+
+@pytest.mark.parametrize("formula", [
+    "F = __import__('os').system('echo hi')", "F = (lambda: 1)()", "F = [x for x in Exam_1]",
+    "F = Exam_1.__class__", "F = " + "(" * 400 + "Exam_1" + ")" * 400, "F = " + "(" * 5000 + "1" + ")" * 5000,
+    "F = open", "F = Exam_1[0]", "F = 'a' * 10", "F = round(Exam_1, 400)", "F = round(Exam_1, 1.5)",
+    "F = drop_lowest(10**18, Quiz_1, Quiz_2)", "F = clip(Exam_1)", "F = where(Exam_1)",
+    "F = " + " + ".join(["Exam_1"] * 20000), "import os", "F = Exam_1 if 1 else 2", "del Exam_1",
+    "F = {1: 2}", "F = Exam_1 @ Exam_1", "F: int = 3", "F += 1", "for i in Exam_1: pass",
+])
+def test_hostile_or_broken_formulas_give_a_message_not_a_crash(formula):
+    with pytest.raises(ge.FormulaError):
+        run(formula)
+
+
+def test_overflow_and_division_by_zero_are_warned_not_crashed():
+    r = run("A = 10 ** 400\nB = Exam_1 / 0\nC = Exam_1 ** 99999")
+    joined = " ".join(r.warnings)
+    assert "`A` is not a number" in joined and "`B` is not a number" in joined and "`C` is not a number" in joined
+
+
+def test_long_but_reasonable_formula_works():
+    r = run("F = " + " + ".join(["Quiz_1"] * 100))
+    assert r.values["F"].tolist() == [1000, 800]
+
+
+def test_unusual_uploads():
+    def gs(rows):
+        head = "First Name,Last Name,SID,Email,Exam 1,Exam 1 - Max Points"
+        return (head + "\n" + "\n".join(rows) + "\n").encode()
+    # no students
+    ds = ge.build_dataset(ge.load_gradescope(gs([])))
+    assert len(ds.students) == 0 and ge.run_formula("F = Exam_1", ge.formula_inputs(ds), 0).values["F"].size == 0
+    # duplicate emails differing in case and spaces: first row kept, and noted
+    ds = ge.build_dataset(ge.load_gradescope(gs(["A,B,0123,a@x.edu,90,100", "C,D,0999, A@X.EDU ,50,100"])))
+    assert len(ds.students) == 1 and ds.scores["Exam_1"].tolist() == [90] and any("more than once" in n for n in ds.notes)
+    # text in a score column, percentages, thousands separators
+    ds = ge.build_dataset(ge.load_gradescope(gs(['A,B,1,a@x.edu,EX,100', 'C,D,2,c@x.edu,85%,100',
+                                                 'E,F,3,e@x.edu,"1,000",100'])))
+    assert np.isnan(ds.scores["Exam_1"].iloc[0]) and ds.scores["Exam_1"].tolist()[1:] == [85, 1000]
+    # rows without an email are ignored; unicode names survive
+    ds = ge.build_dataset(ge.load_gradescope(gs(["Zoë,Ñúñez,1,z@x.edu,70,100", "No,Email,2,,60,100"])))
+    assert ds.students["First Name"].tolist() == ["Zoë"]

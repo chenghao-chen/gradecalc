@@ -270,12 +270,13 @@ final_col = st.selectbox("Final grade column", computed, key="final_col",
 
 vals = table[final_col].to_numpy(dtype=float)
 finite = vals[np.isfinite(vals)]
-s1, s2, s3, s4 = st.columns(4)
+s1, s2, s3, s4, s5 = st.columns(5)
 if finite.size:
     s1.metric("Average", f"{finite.mean():.2f}")
     s2.metric("Median", f"{np.median(finite):.2f}")
-    s3.metric("Lowest", f"{finite.min():.2f}")
-    s4.metric("Highest", f"{finite.max():.2f}")
+    s3.metric("Std dev", f"{finite.std():.2f}", help="Standard deviation of the whole class (population, like Excel's STDEVP)")
+    s4.metric("Lowest", f"{finite.min():.2f}")
+    s5.metric("Highest", f"{finite.max():.2f}")
     with st.expander("Distribution", expanded=True):
         st.bar_chart(ge.histogram(vals), y="Students", height=220)
 
@@ -324,7 +325,7 @@ with d1:
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                        width="stretch", type="primary")
 with d2:
-    st.download_button("⬇️ Download CSV (grades only)", data=download.to_csv(index=False).encode("utf-8-sig"),
+    st.download_button("⬇️ Download CSV (grades only)", data=ge.to_csv_bytes(download),
                        file_name="Final_Grades.csv", mime="text/csv", width="stretch")
 st.caption("The Excel report: **Exported Grades** on the left (the results as fixed values, in the uploaded "
            "order, with a summary and distribution chart), then one sheet per formula line calculated by cell "
