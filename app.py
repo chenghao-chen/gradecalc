@@ -201,29 +201,29 @@ with tools[3]:
     use_plain = not HAS_ACE or st.toggle("Plain text editor", value=False,
                                          help="Use this if the code editor doesn't load in your browser")
 
-ed_col, ref_col = st.columns([2, 1])
-with ed_col:
-    ver = st.session_state.editor_version
-    if use_plain or not HAS_ACE:
-        text = st.text_area("Formula", value=st.session_state.formula, height=460,
-                            key=f"formula_text_{ver}", label_visibility="collapsed")
-    else:
-        text = st_ace(value=st.session_state.formula, language="python", theme="chrome",
-                      keybinding="vscode", show_gutter=True, auto_update=True, height=460,
-                      wrap=False, font_size=14, key=f"formula_ace_{ver}")
-    if text is not None and text != st.session_state.formula:
-        st.session_state.formula = text
-    st.caption("Autocomplete suggests names already in the editor. Every variable name is listed on the right.")
+st.info("💡 **Formula Builder:** Start typing a variable name below and the editor will **autocomplete** it for you.")
+ver = st.session_state.editor_version
+if use_plain or not HAS_ACE:
+    text = st.text_area("Formula", value=st.session_state.formula, height=500,
+                        key=f"formula_text_{ver}", label_visibility="collapsed")
+else:
+    text = st_ace(value=st.session_state.formula, language="python", theme="chrome",
+                  keybinding="vscode", show_gutter=True, auto_update=True, height=500,
+                  wrap=True, key=f"formula_ace_{ver}")
+if text is not None and text != st.session_state.formula:
+    st.session_state.formula = text
 
-with ref_col:
+with st.expander("Variable names and functions"):
     tab_vars, tab_funcs = st.tabs(["Variables", "Functions"])
     with tab_vars:
         vq = st.text_input("Search variables", placeholder="e.g. exam", key="var_search")
-        vt = summary[["Variable", "Max points", "Blank"]] if len(summary) else summary
+        vt = summary[["Variable", "Column", "Max points", "Blank"]] if len(summary) else summary
         if vq and len(vt):
             vt = vt[summary["Variable"].str.contains(vq, case=False) | summary["Column"].str.contains(vq, case=False)]
-        st.dataframe(vt, hide_index=True, width="stretch", height=380,
-                     column_config={"Max points": st.column_config.NumberColumn(format="%g")})
+        st.dataframe(vt, hide_index=True, width="stretch", height=320,
+                     column_config={"Variable": st.column_config.TextColumn("Formula name"),
+                                    "Column": st.column_config.TextColumn("Original column"),
+                                    "Max points": st.column_config.NumberColumn(format="%g")})
     with tab_funcs:
         for sig, doc in ge.FUNCTION_DOCS.items():
             st.markdown(f"`{sig}` — {doc}")

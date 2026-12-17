@@ -30,7 +30,7 @@
     mount(
       {
         entrypoint: "app.py",
-        requirements: ["openpyxl", "xlsxwriter"],
+        requirements: ["openpyxl", "xlsxwriter", "streamlit-ace"],
         files: Object.fromEntries(files.map((f) => [f, { url: "./" + f + fresh }])),
         streamlitConfig: { "client.toolbarMode": "viewer", "browser.gatherUsageStats": false },
       },
