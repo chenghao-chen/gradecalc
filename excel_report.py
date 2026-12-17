@@ -564,13 +564,13 @@ def _curve_and_letters(wb, ws, n, headers, final_idx, final_name, final_vals, de
     """Curved Grade and Letter Grade columns, plus an editable power curve, letter scale, stats and charts."""
     name = ws.get_name()
     q = _q(name)
-    # Editable cells: blue text in a thin box (the usual spreadsheet convention for inputs).
-    edit = wb.add_format({"font_color": "#0000FF", "border": 1, "border_color": "#BFBFBF"})
-    edit_num = wb.add_format({"font_color": "#0000FF", "border": 1, "border_color": "#BFBFBF", "num_format": "0.0"})
-    edit_exp = wb.add_format({"font_color": "#0000FF", "border": 1, "border_color": "#BFBFBF", "num_format": "0.00"})
+    # Editable cells: light blue fill with a thin border.
+    edit_style = {"bg_color": "#DDEBF7", "border": 1, "border_color": "#BFBFBF"}
+    edit = wb.add_format(edit_style)
+    edit_num = wb.add_format({**edit_style, "num_format": "0.0"})
+    edit_exp = wb.add_format({**edit_style, "num_format": "0.00"})
     two = wb.add_format({"num_format": "0.00"})
     pct = wb.add_format({"num_format": "0%"})
-    note = wb.add_format({"italic": True, "font_color": "#666666"})
     fcol = xl_col_to_name(final_idx)
     ccol_i, lcol_i = len(headers) - 2, len(headers) - 1
     ccol, lcol = xl_col_to_name(ccol_i), xl_col_to_name(lcol_i)
@@ -578,7 +578,7 @@ def _curve_and_letters(wb, ws, n, headers, final_idx, final_name, final_vals, de
     curved_rng = f"${ccol}$2:${ccol}${n + 1}"
     letter_rng = f"${lcol}$2:${lcol}${n + 1}"
     sc = len(headers) + 1                       # first column of the side panel
-    A, B = xl_col_to_name(sc), xl_col_to_name(sc + 1)
+    B = xl_col_to_name(sc + 1)
 
     def name_or_ref(wanted, ref):
         if wanted.lower() in defined:
@@ -587,70 +587,20 @@ def _curve_and_letters(wb, ws, n, headers, final_idx, final_name, final_vals, de
         defined.add(wanted.lower())
         return wanted
 
-    # --- Power curve inputs ---
-    ws.write_string(0, sc, "Curve", section)
-    ws.write_string(1, sc, "Exponent", bold)
-    ws.write_number(1, sc + 1, 1, edit_exp)
-    ws.write_string(2, sc, "Full score", bold)
-    ws.write_number(2, sc + 1, 100, edit)
-    exp_ = name_or_ref("Curve_Exponent", f"${B}$2")
-    full = name_or_ref("Curve_Full_Score", f"${B}$3")
-    ws.write_string(3, sc, f"Curved Grade = Full score × ({final_name} ÷ Full score) ^ Exponent. "
-                           "An exponent below 1 raises grades (e.g. 0.9); 1 leaves them unchanged.", note)
-
-    # --- Letter scale (editable, with spare rows) ---
-    top = 5
-    ws.write_string(top, sc, "Letter scale", section)
-    ws.write_row(top + 1, sc, ["Letter", "Minimum", "Grade points", "Count", "Share"], bold)
-    first, last = top + 2, top + 1 + len(DEFAULT_SCALE) + SPARE_SCALE_ROWS
-    L, M, P, S = (f"${xl_col_to_name(sc + k)}${first + 1}:${xl_col_to_name(sc + k)}${last + 1}" for k in range(4))
-    letters = name_or_ref("Scale_Letters", L)
-    mins = name_or_ref("Scale_Minimum", M)
-    points = name_or_ref("Scale_Points", P)
-
     raw = np.asarray(final_vals, dtype=float)
     curved = power_curve(raw, 1.0, 100.0, decimals)          # the defaults: no change
     cached_letters = []
     for v in curved:
         hit = letter_for(v) if np.isfinite(v) else None
         cached_letters.append(hit[0] if hit else "")
-    for i in range(len(DEFAULT_SCALE) + SPARE_SCALE_ROWS):
-        r = first + i
-        if i < len(DEFAULT_SCALE):
-            letter, minimum, gp = DEFAULT_SCALE[i]
-            ws.write_string(r, sc, letter, edit)
-            ws.write_number(r, sc + 1, minimum, edit_num)
-            ws.write_number(r, sc + 2, gp, edit_num)
-            count = cached_letters.count(letter)
-        else:
-            for k in range(3):
-                ws.write_blank(r, sc + k, None, edit)
-            count = ""
-        cell = f"{A}{r + 1}"
-        # SUMPRODUCT(--(range=cell)) counts exact matches (COUNTIF would treat * and ? in a letter as wildcards)
-        ws.write_formula(r, sc + 3, f'=IF({cell}="","",SUMPRODUCT(--({letter_rng}={cell})))', None, count)
-        share = (count / n) if count != "" and n else ""
-        ws.write_formula(r, sc + 4, f'=IF({cell}="","",{xl_col_to_name(sc + 3)}{r + 1}/COUNT({curved_rng}))',
-                         pct, share)
-
-    # --- Curved Grade and Letter Grade columns ---
-    for r in range(n):
-        row = r + 2
-        v = curved[r]
-        ws.write_formula(r + 1, ccol_i,
-                         f'=IF(ISNUMBER({fcol}{row}),ROUND({full}*(MAX({fcol}{row},0)/{full})^{exp_},{decimals}),"")',
-                         rounded, float(v) if np.isfinite(v) else "")
-        ws.write_formula(r + 1, lcol_i,
-                         f'=IF(ISNUMBER({ccol}{row}),IFERROR(INDEX({letters},MATCH(SUMPRODUCT(MAX(({mins}<={ccol}{row})'
-                         f'*({mins}<>"")*{mins})),{mins},0)),""),"")', None, cached_letters[r])
-
-    # --- Stats and histograms: 1. raw grade, 2. curved grade; then 3. average GPA ---
     fin_raw, fin_cur = raw[np.isfinite(raw)], curved[np.isfinite(curved)]
     lo = int(math.floor(fin_raw.min() / 5) * 5) if fin_raw.size else 0
     edges = list(range(max(0, min(lo, 95)), 100, 5))
-    charts = []
+    chart_col = sc + 9                          # charts sit right of the letter scale
+    CHART_ROWS = 16                             # a 300 px chart covers about 16 rows
 
     def stats_block(top_row, title, rng, vals):
+        """Stats in the first two columns, histogram counts beside them; returns the next free row."""
         ws.write_string(top_row, sc, title, section)
         rows = [("Average", f"AVERAGE({rng})", vals.mean() if vals.size else 0, two),
                 ("Median", f"MEDIAN({rng})", float(np.median(vals)) if vals.size else 0, two),
@@ -660,7 +610,6 @@ def _curve_and_letters(wb, ws, n, headers, final_idx, final_name, final_vals, de
         for i, (label, f, cv, fmt) in enumerate(rows, start=1):
             ws.write_string(top_row + i, sc, label, bold)
             ws.write_formula(top_row + i, sc + 1, "=" + f, fmt, float(cv))
-        # histogram counts beside the stats (they feed the chart)
         ws.write_row(top_row, sc + 3, ["Score range", "Count"], bold)
         for i, e in enumerate(edges):
             r = top_row + 1 + i
@@ -674,30 +623,84 @@ def _curve_and_letters(wb, ws, n, headers, final_idx, final_name, final_vals, de
                 cnt = int(((vals >= e) & (vals < e + 5)).sum())
             ws.write_string(r, sc + 3, label)
             ws.write_formula(r, sc + 4, f, None, cnt)
-        charts.append((title.replace("Stats of", "Distribution of"), top_row + 1, top_row + len(edges)))
-        return top_row + max(len(rows), len(edges)) + 2
-
-    nxt = stats_block(last + 2, f"Stats of {final_name}", raw_rng, fin_raw)
-    nxt = stats_block(nxt, "Stats of Curved Grade", curved_rng, fin_cur)
-    gpa = (sum(letter_for(v)[2] for v in fin_cur if letter_for(v)) / len(fin_cur)) if fin_cur.size else 0
-    ws.write_string(nxt, sc, "Average GPA", section)
-    ws.write_formula(nxt, sc + 1, f'=IFERROR(SUMPRODUCT({S},{points})/COUNT({curved_rng}),"")', two, float(gpa))
-
-    for k, w in enumerate([14, 10, 12, 12, 8]):
-        ws.set_column(sc + k, sc + k, w)
-
-    # --- Histograms, to the right of the panel ---
-    for i, (title, r0, r1) in enumerate(charts):
         ch = wb.add_chart({"type": "column"})
-        ch.add_series({"name": "Students", "categories": [name, r0, sc + 3, r1, sc + 3],
-                       "values": [name, r0, sc + 4, r1, sc + 4],
+        ch.add_series({"name": "Students", "categories": [name, top_row + 1, sc + 3, top_row + len(edges), sc + 3],
+                       "values": [name, top_row + 1, sc + 4, top_row + len(edges), sc + 4],
                        "fill": {"color": "#4472C4"}, "border": {"none": True}, "gap": 50})
-        ch.set_title({"name": title, "name_font": {"size": 12}})
+        ch.set_title({"name": title.replace("Stats of", "Distribution of"), "name_font": {"size": 12}})
         ch.set_legend({"none": True})
         ch.set_x_axis({"name": "Score range"})
         ch.set_y_axis({"name": "Students", "major_gridlines": {"visible": True, "line": {"color": "#E0E0E0"}}})
         ch.set_size({"width": 560, "height": 300})
-        ws.insert_chart(i * 16, sc + 6, ch)
+        ws.insert_chart(top_row, chart_col, ch)
+        return top_row + max(len(rows) + 1, len(edges) + 1, CHART_ROWS) + 1
+
+    # --- 1. Stats of the raw grade, with its histogram ---
+    nxt = stats_block(0, f"Stats of {final_name}", raw_rng, fin_raw)
+
+    # --- 2. Curve (left) and letter scale (right), side by side ---
+    top = nxt
+    ws.write_string(top, sc, "Curve", section)
+    ws.write_string(top + 1, sc, "Exponent", bold)
+    ws.write_number(top + 1, sc + 1, 1, edit_exp)
+    ws.write_string(top + 2, sc, "Full score", bold)
+    ws.write_number(top + 2, sc + 1, 100, edit)
+    exp_ = name_or_ref("Curve_Exponent", f"${B}${top + 2}")
+    full = name_or_ref("Curve_Full_Score", f"${B}${top + 3}")
+    wrap_note = wb.add_format({"italic": True, "font_color": "#666666", "text_wrap": True, "valign": "top"})
+    ws.merge_range(top + 4, sc, top + 9, sc + 1,
+                   f"Curved Grade = Full score × ({final_name} ÷ Full score) ^ Exponent. "
+                   "An exponent below 1 raises grades (e.g. 0.9); 1 leaves them unchanged.", wrap_note)
+
+    ls = sc + 3                                 # letter scale columns
+    LS = xl_col_to_name(ls)
+    ws.write_string(top, ls, "Letter scale", section)
+    ws.write_row(top + 1, ls, ["Letter", "Minimum", "Grade points", "Count", "Share"], bold)
+    first, last = top + 2, top + 1 + len(DEFAULT_SCALE) + SPARE_SCALE_ROWS
+    L, M, P, S = (f"${xl_col_to_name(ls + k)}${first + 1}:${xl_col_to_name(ls + k)}${last + 1}" for k in range(4))
+    letters = name_or_ref("Scale_Letters", L)
+    mins = name_or_ref("Scale_Minimum", M)
+    points = name_or_ref("Scale_Points", P)
+    for i in range(len(DEFAULT_SCALE) + SPARE_SCALE_ROWS):
+        r = first + i
+        if i < len(DEFAULT_SCALE):
+            letter, minimum, gp = DEFAULT_SCALE[i]
+            ws.write_string(r, ls, letter, edit)
+            ws.write_number(r, ls + 1, minimum, edit_num)
+            ws.write_number(r, ls + 2, gp, edit_num)
+            count = cached_letters.count(letter)
+        else:
+            for k in range(3):
+                ws.write_blank(r, ls + k, None, edit)
+            count = ""
+        cell = f"{LS}{r + 1}"
+        # SUMPRODUCT(--(range=cell)) counts exact matches (COUNTIF would treat * and ? in a letter as wildcards)
+        ws.write_formula(r, ls + 3, f'=IF({cell}="","",SUMPRODUCT(--({letter_rng}={cell})))', None, count)
+        share = (count / n) if count != "" and n else ""
+        ws.write_formula(r, ls + 4, f'=IF({cell}="","",{xl_col_to_name(ls + 3)}{r + 1}/COUNT({curved_rng}))',
+                         pct, share)
+    nxt = last + 2
+
+    # --- Curved Grade and Letter Grade columns ---
+    for r in range(n):
+        row = r + 2
+        v = curved[r]
+        ws.write_formula(r + 1, ccol_i,
+                         f'=IF(ISNUMBER({fcol}{row}),ROUND({full}*(MAX({fcol}{row},0)/{full})^{exp_},{decimals}),"")',
+                         rounded, float(v) if np.isfinite(v) else "")
+        ws.write_formula(r + 1, lcol_i,
+                         f'=IF(ISNUMBER({ccol}{row}),IFERROR(INDEX({letters},MATCH(SUMPRODUCT(MAX(({mins}<={ccol}{row})'
+                         f'*({mins}<>"")*{mins})),{mins},0)),""),"")', None, cached_letters[r])
+
+    # --- 3. Stats of the curved grade, with its histogram, and the average GPA ---
+    cur_top = nxt
+    stats_block(cur_top, "Stats of Curved Grade", curved_rng, fin_cur)
+    gpa = (sum(letter_for(v)[2] for v in fin_cur if letter_for(v)) / len(fin_cur)) if fin_cur.size else 0
+    ws.write_string(cur_top + 7, sc, "Average GPA", bold)
+    ws.write_formula(cur_top + 7, sc + 1, f'=IFERROR(SUMPRODUCT({S},{points})/COUNT({curved_rng}),"")', two, float(gpa))
+
+    for k, w in enumerate([14, 10, 2, 12, 10, 12, 8, 8, 2]):
+        ws.set_column(sc + k, sc + k, w)
 
 
 def _cached(v) -> float | str:
