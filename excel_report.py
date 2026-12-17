@@ -222,7 +222,7 @@ _TEXT_COLUMNS = {"first name", "last name", "name", "student name", "sid", "stud
 
 def build_report(ds: ge.Dataset, res: ge.FormulaResult, formula: str, decimals: int, sort_by: str,
                  info: list[tuple[str, str]], sources: list[dict]) -> bytes:
-    """Final Grades | one sheet per formula line | the uploaded files as they are | Settings & log.
+    """Exported Grades | one sheet per formula line | the uploaded files as they are | Settings & log.
 
     `sources`: [{"name": original file name, "data": bytes, "label": "Gradescope" or "iClicker"}].
     Every number outside the uploaded-file sheets is a reference or a formula (plus typed Settings)."""
@@ -242,7 +242,7 @@ def build_report(ds: ge.Dataset, res: ge.FormulaResult, formula: str, decimals: 
     mono = wb.add_format({"font_name": "Consolas"})
 
     taken: set[str] = set()
-    ws_final = wb.add_worksheet(_sheet_title("Final Grades", taken))
+    ws_final = wb.add_worksheet(_sheet_title("Exported Grades", taken))
     counts: dict[str, int] = {}
     for step in res.steps:
         counts[step["name"]] = counts.get(step["name"], 0) + 1
@@ -446,37 +446,70 @@ def build_report(ds: ge.Dataset, res: ge.FormulaResult, formula: str, decimals: 
         letter = xl_col_to_name(res_col)
         tr.ranges[name] = f"{sheet_q}!${letter}${first_row}:${letter}${first_row + n - 1}"
 
-    # ---------- Final Grades ----------
+    # ---------- Exported Grades: the app's results as fixed values, in the uploaded order ----------
     export = res.export or [s["name"] for s in res.steps if np.ndim(s["value"]) != 0]
     export = list(dict.fromkeys(export))
     final_vals = {nm: (res.values[nm] if nm in res.values else ds.scores[nm].fillna(0).to_numpy(dtype=float))
                   for nm in export}
-    key = np.asarray(ge._as_array(final_vals.get(sort_by, np.zeros(n)), n), dtype=float)
-    order = sorted(range(n), key=lambda r: (not np.isfinite(key[r]), -key[r] if np.isfinite(key[r]) else 0))
     headers = id_cols + export
     ws_final.write_row(0, 0, headers, bold)
-    for out_r, r in enumerate(order, start=1):
+    for r in range(n):
         for c_i, c in enumerate(id_cols):
-            write_ident(ws_final, out_r, c_i, c, r)
+            v = students.iloc[r][c]
+            if v is not None:
+                ws_final.write_string(r + 1, c_i, str(v))
         for j, nm in enumerate(export, start=len(id_cols)):
-            val = ge._as_array(final_vals[nm], n)[r]
-            cur = current.get(nm)
-            if cur and cur[0] == "sheet":
-                ref = f"{cur[1]}!{xl_col_to_name(cur[2])}{first_row + r}"
-            elif cur and cur[0] == "scalar":
-                ref = cur[1]
-            else:
-                item = ds.items[nm]
-                ref = raw_ref(item.source, item.column, r)
-                if ref is None:
-                    _write_value(ws_final, out_r, j, 0, rounded)
-                    continue
-                ref = f"N({ref})"   # blank counts as 0
-            ws_final.write_formula(out_r, j, f"=ROUND({ref},{decimals})", rounded,
-                                   _cached(ge._round_half_up(val, decimals)))
+            val = float(ge._as_array(final_vals[nm], n)[r])
+            _write_value(ws_final, r + 1, j, ge._round_half_up(np.array([val]), decimals)[0], rounded)
     for c_i, c in enumerate(headers):
         ws_final.set_column(c_i, c_i, 24 if c == "Email" else max(12, min(len(c) + 2, 30)))
     ws_final.freeze_panes(1, 0)
+    ws_final.autofilter(0, 0, max(n, 1), len(headers) - 1)
+
+    # Summary and distribution of the final grade, to the right of the table (formulas over the column).
+    if sort_by in export and n:
+        gcol = xl_col_to_name(len(id_cols) + export.index(sort_by))
+        rng = f"${gcol}$2:${gcol}${n + 1}"
+        sc = len(headers) + 1                     # one empty column after the table
+        two = wb.add_format({"num_format": "0.00"})
+        ws_final.write_string(0, sc, f"Summary of {sort_by}", section)
+        stats = [("Average", f"AVERAGE({rng})"), ("Median", f"MEDIAN({rng})"), ("Lowest", f"MIN({rng})"),
+                 ("Highest", f"MAX({rng})"), ("Students", f"COUNT({rng})")]
+        vals = ge._round_half_up(np.asarray(ge._as_array(final_vals[sort_by], n), dtype=float), decimals)
+        fin = vals[np.isfinite(vals)]
+        cached = [fin.mean(), float(np.median(fin)), fin.min(), fin.max(), len(fin)] if fin.size else [0] * 5
+        for i, ((label, f), cv) in enumerate(zip(stats, cached), start=1):
+            ws_final.write_string(i, sc, label, bold)
+            ws_final.write_formula(i, sc + 1, "=" + f, two if label != "Students" else None, float(cv))
+        hist = ge.histogram(vals)
+        top = 8
+        ws_final.write_string(top - 1, sc, "Distribution", section)
+        ws_final.write_row(top, sc, ["Score range", "Students"], bold)
+        labels = list(hist.index)
+        for i, lab in enumerate(labels):
+            lo, hi = (int(x) for x in lab.split("–"))
+            last = i == len(labels) - 1
+            f = (f'=COUNTIFS({rng},">="&{lo},{rng},"{"<=" if last else "<"}"&{hi})')
+            ws_final.write_string(top + 1 + i, sc, lab)
+            ws_final.write_formula(top + 1 + i, sc + 1, f, None, int(hist["Students"].iloc[i]))
+        ws_final.set_column(sc, sc, 14)
+        ws_final.set_column(sc + 1, sc + 1, 10)
+        if labels:
+            chart = wb.add_chart({"type": "column"})
+            last_row = top + len(labels)
+            chart.add_series({
+                "name": "Students",
+                "categories": [ws_final.get_name(), top + 1, sc, last_row, sc],
+                "values": [ws_final.get_name(), top + 1, sc + 1, last_row, sc + 1],
+                "fill": {"color": "#83C9FF"}, "border": {"none": True}, "gap": 30,
+            })
+            chart.set_title({"name": f"Distribution of {sort_by}", "name_font": {"size": 12}})
+            chart.set_legend({"none": True})
+            chart.set_x_axis({"name": "Score range"})
+            chart.set_y_axis({"name": "Students", "major_gridlines": {"visible": True,
+                                                                       "line": {"color": "#E0E0E0"}}})
+            chart.set_size({"width": 560, "height": 300})
+            ws_final.insert_chart(0, sc + 3, chart)
 
     # ---------- Log (below the settings) ----------
     row = set_row + 2
@@ -493,7 +526,9 @@ def build_report(ds: ge.Dataset, res: ge.FormulaResult, formula: str, decimals: 
         row += 1
 
     block("About this report", info)
-    sheets_desc = [("Final Grades", "The final roster, rounded, sorted by " + sort_by + ".")]
+    sheets_desc = [("Exported Grades", "The app's results (the export(...) columns), rounded, in the order of the "
+                                       f"uploaded file, as fixed values; summary and distribution of {sort_by} "
+                                       "on the right.")]
     for i, ws in var_sheets.items():
         sheets_desc.append((ws.get_name(), f"How line {res.steps[i]['line']} is calculated for every student."))
     for src, ws in zip(sources, raw_sheets):
@@ -501,10 +536,12 @@ def build_report(ds: ge.Dataset, res: ge.FormulaResult, formula: str, decimals: 
     sheets_desc.append((log_title, "Settings (change one and the workbook recalculates), and this log."))
     block("Sheets", sheets_desc)
     block("Rules", [
-        ("By reference", "Every number on Final Grades and the calculation sheets is a formula that refers back to "
-                         "the uploaded-file sheets or to Settings. Click a cell to see where it comes from."),
+        ("By reference", "Every number on the calculation sheets is a formula that refers back to the uploaded-file "
+                         "sheets, to earlier calculation sheets or to Settings. Click a cell to see where it comes "
+                         "from. Exported Grades holds the app's results as fixed values, so editing the calculation "
+                         "sheets does not change it."),
         ("Blank scores", "Blank in the uploaded file and counted as 0 (shown in yellow on the calculation sheets)."),
-        ("Rounding", f"Final Grades rounds to {decimals} decimal places with Excel's ROUND (.5 rounds up). "
+        ("Rounding", f"Exported Grades is rounded to {decimals} decimal places (.5 rounds up). "
                      "The calculation sheets are not rounded."),
     ])
     used_funcs = sorted({x.func.id for s in res.steps for x in ast.walk(s["expr"])

@@ -309,8 +309,8 @@ info = [
     ("iClicker file", f"{ic_file.name} (SHA-256 {ge.file_fingerprint(ic_bytes)})" if ic_file else "none"),
     ("Students", str(n_students)),
     ("Blank scores", "counted as 0"),
-    ("Rounding", f"{decimals} decimal places, .5 rounds up, on Final Grades only (Calculation is unrounded)"),
-    ("Sorted by", f"{final_col}, highest first"),
+    ("Rounding", f"{decimals} decimal places, .5 rounds up, on Exported Grades only (calculation sheets unrounded)"),
+    ("Final grade column", final_col),
 ] + [("Warning", w) for w in result["warnings"]] + [("Data note", n) for n in ds.notes]
 d1, d2 = st.columns(2)
 download = display.sort_values(final_col, ascending=False, na_position="last")
@@ -326,10 +326,11 @@ with d1:
 with d2:
     st.download_button("⬇️ Download CSV (grades only)", data=download.to_csv(index=False).encode("utf-8-sig"),
                        file_name="Final_Grades.csv", mime="text/csv", width="stretch")
-st.caption("The Excel report shows how every grade was calculated, all by cell reference: **Final Grades** on "
-           "the left, then one sheet per formula line (e.g. Project, with the columns it adds up), then your "
-           "uploaded files unchanged (named after the files), and **Settings & log** on the right (settings such "
-           "as DROP, file fingerprints, rules, functions used and the formula). Click any cell to trace it back. "
-           "Excel drops leading zeros from SIDs when it opens a CSV; the .xlsx keeps them.")
+st.caption("The Excel report: **Exported Grades** on the left (the results as fixed values, in the uploaded "
+           "order, with a summary and distribution chart), then one sheet per formula line calculated by cell "
+           "reference (e.g. Project, with the columns it adds up), then your uploaded files unchanged (named after "
+           "the files), and **Settings & log** on the right (settings such as DROP, file fingerprints, rules, "
+           "functions used and the formula). Excel drops leading zeros from SIDs when it opens a CSV; the .xlsx "
+           "keeps them.")
 
 footer()

@@ -40,6 +40,16 @@ def var_sheet(wb, label):
     return ws, [c.value for c in ws[2]], 3
 
 
+def table_header(ws):
+    """Header of the table at the top left (stops at the first empty header cell)."""
+    out = []
+    for c in ws[1]:
+        if c.value is None:
+            break
+        out.append(c.value)
+    return out
+
+
 def sources(ic=False):
     out = [{"name": "Course_grades.csv", "data": GS, "label": "Gradescope"}]
     if ic:
@@ -67,7 +77,7 @@ def test_sheet_order_and_raw_files():
     ds = dataset(ic=True)
     res, data = build(ds, FORMULA)
     wb = openpyxl.load_workbook(io.BytesIO(data))
-    assert wb.sheetnames == ["Final Grades", "A (line 3)", "B", "C", "D", "E", "G", "I", "Z", "N", "A (line 13)",
+    assert wb.sheetnames == ["Exported Grades", "A (line 3)", "B", "C", "D", "E", "G", "I", "Z", "N", "A (line 13)",
                              "P", "Course_grades", "iclicker_export", "Settings & log"]
     raw = list(wb["Course_grades"].iter_rows(values_only=True))
     assert raw[0][:5] == ("First Name", "Last Name", "SID", "Email", "Exam 1")
@@ -83,7 +93,7 @@ def test_every_number_is_a_reference():
     res, data = build(ds, GS_ONLY, ic=False)
     wb = openpyxl.load_workbook(io.BytesIO(data))
     for ws in wb.worksheets:
-        if ws.title in ("Course_grades", "Settings & log"):
+        if ws.title in ("Course_grades", "Settings & log", "Exported Grades"):
             continue
         for row in ws.iter_rows(min_row=2):
             for c in row:
@@ -105,10 +115,22 @@ def test_every_number_is_a_reference():
     assert log[2][:3] == ("K", 1, 1) and log[3][0] == "H" and str(log[3][1]).startswith("=2*'Settings & log'!$B$3")
     flat = " ".join(str(x) for r in log for x in r if x is not None)
     assert "Functions used" in flat and "drop_lowest(k, a, b, ...)" in flat and "Values only" not in flat
-    fg = wb["Final Grades"]
-    hdr = [c.value for c in fg[1]]
-    assert fg.cell(row=2, column=hdr.index("A") + 1).value.startswith("=ROUND('A (line 13)'!")
-    assert fg.cell(row=2, column=1).value.startswith("='Course_grades'!A")
+    eg = wb["Exported Grades"]
+    hdr = table_header(eg)
+    # fixed values in the uploaded order (Ann, then Bob), rounded to 3 places
+    assert [eg.cell(row=r, column=1).value for r in (2, 3)] == ["Ann", "Bob"]
+    a_vals = [eg.cell(row=r, column=hdr.index("A") + 1).value for r in (2, 3)]
+    assert a_vals == pytest.approx(list(ge._round_half_up(res.values["A"], 3)))
+    assert eg.cell(row=2, column=3).value == "012345678"
+    # summary and distribution to the right, as formulas over the A column, plus a chart
+    sc = len(hdr) + 1
+    col = xr.xl_col_to_name(hdr.index("A"))
+    assert eg.cell(row=1, column=sc + 1).value == "Summary of A"
+    assert eg.cell(row=2, column=sc + 2).value == f"=AVERAGE(${col}$2:${col}$3)"
+    assert eg.cell(row=9, column=sc + 1).value == "Score range"
+    assert eg.cell(row=10, column=sc + 2).value.startswith(f'=COUNTIFS(${col}$2:${col}$3,">="&')
+    assert len(eg._charts) == 1
+    assert eg.auto_filter.ref == "A1:" + xr.xl_col_to_name(len(hdr) - 1) + "3"
 
 
 def test_unsupported_piece_falls_back_to_values_and_says_so():
@@ -162,11 +184,11 @@ def _compare(ds, res, wb, decimals):
     for step in res.steps:
         if np.ndim(step["value"]) == 0:
             assert settings[step["name"]] == pytest.approx(step["value"])
-    fg = wb["Final Grades"]
-    fh = [c.value for c in fg[1]]
+    fg = wb["Exported Grades"]
+    fh = table_header(fg)
     out = ge.build_results(ds, res)
     emails = list(out["Email"])
-    for row in fg.iter_rows(min_row=2, values_only=True):
+    for row in fg.iter_rows(min_row=2, max_row=n + 1, values_only=True):
         i = emails.index(row[fh.index("Email")].strip().lower())
         for col in out.columns[len(ds.students.columns):]:
             exp = ge._round_half_up(np.array([out[col].iloc[i]]), decimals)[0]
@@ -193,4 +215,14 @@ def test_preset_report_recalculates(tmp_path, drop):
                       srcs=[{"name": SAMPLE.name, "data": SAMPLE.read_bytes(), "label": "Gradescope"}])
     wb = _recalc(data, tmp_path)
     assert _compare(ds, res, wb, 2) == 4 * len(ds.students)
+    # the summary next to Exported Grades is recalculated from the table's own values
+    eg = wb["Exported Grades"]
+    hdr = table_header(eg)
+    sc = len(hdr) + 1
+    final = ge._round_half_up(res.values["Final_Grade"], 2)
+    assert eg.cell(row=2, column=sc + 2).value == pytest.approx(final.mean())
+    assert eg.cell(row=3, column=sc + 2).value == pytest.approx(np.median(final))
+    assert eg.cell(row=6, column=sc + 2).value == len(final)
+    counts = [eg.cell(row=10 + i, column=sc + 2).value for i in range(len(ge.histogram(final)))]
+    assert counts == ge.histogram(final)["Students"].tolist() and sum(counts) == len(final)
     assert openpyxl.load_workbook(io.BytesIO(data)).defined_names["DROP"] is not None
