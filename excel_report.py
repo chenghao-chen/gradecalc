@@ -451,7 +451,8 @@ def build_report(ds: ge.Dataset, res: ge.FormulaResult, formula: str, decimals: 
     export = list(dict.fromkeys(export))
     final_vals = {nm: (res.values[nm] if nm in res.values else ds.scores[nm].fillna(0).to_numpy(dtype=float))
                   for nm in export}
-    headers = id_cols + export
+    has_final = sort_by in export and n > 0
+    headers = id_cols + export + (["Curved Grade", "Letter Grade"] if has_final else [])
     ws_final.write_row(0, 0, headers, bold)
     for r in range(n):
         for c_i, c in enumerate(id_cols):
@@ -466,50 +467,11 @@ def build_report(ds: ge.Dataset, res: ge.FormulaResult, formula: str, decimals: 
     ws_final.freeze_panes(1, 0)
     ws_final.autofilter(0, 0, max(n, 1), len(headers) - 1)
 
-    # Summary and distribution of the final grade, to the right of the table (formulas over the column).
-    if sort_by in export and n:
-        gcol = xl_col_to_name(len(id_cols) + export.index(sort_by))
-        rng = f"${gcol}$2:${gcol}${n + 1}"
-        sc = len(headers) + 1                     # one empty column after the table
-        two = wb.add_format({"num_format": "0.00"})
-        ws_final.write_string(0, sc, f"Summary of {sort_by}", section)
-        stats = [("Average", f"AVERAGE({rng})"), ("Median", f"MEDIAN({rng})"), ("Lowest", f"MIN({rng})"),
-                 ("Highest", f"MAX({rng})"), ("Students", f"COUNT({rng})")]
-        vals = ge._round_half_up(np.asarray(ge._as_array(final_vals[sort_by], n), dtype=float), decimals)
-        fin = vals[np.isfinite(vals)]
-        cached = [fin.mean(), float(np.median(fin)), fin.min(), fin.max(), len(fin)] if fin.size else [0] * 5
-        for i, ((label, f), cv) in enumerate(zip(stats, cached), start=1):
-            ws_final.write_string(i, sc, label, bold)
-            ws_final.write_formula(i, sc + 1, "=" + f, two if label != "Students" else None, float(cv))
-        hist = ge.histogram(vals)
-        top = 8
-        ws_final.write_string(top - 1, sc, "Distribution", section)
-        ws_final.write_row(top, sc, ["Score range", "Students"], bold)
-        labels = list(hist.index)
-        for i, lab in enumerate(labels):
-            lo, hi = (int(x) for x in lab.split("–"))
-            last = i == len(labels) - 1
-            f = (f'=COUNTIFS({rng},">="&{lo},{rng},"{"<=" if last else "<"}"&{hi})')
-            ws_final.write_string(top + 1 + i, sc, lab)
-            ws_final.write_formula(top + 1 + i, sc + 1, f, None, int(hist["Students"].iloc[i]))
-        ws_final.set_column(sc, sc, 14)
-        ws_final.set_column(sc + 1, sc + 1, 10)
-        if labels:
-            chart = wb.add_chart({"type": "column"})
-            last_row = top + len(labels)
-            chart.add_series({
-                "name": "Students",
-                "categories": [ws_final.get_name(), top + 1, sc, last_row, sc],
-                "values": [ws_final.get_name(), top + 1, sc + 1, last_row, sc + 1],
-                "fill": {"color": "#83C9FF"}, "border": {"none": True}, "gap": 30,
-            })
-            chart.set_title({"name": f"Distribution of {sort_by}", "name_font": {"size": 12}})
-            chart.set_legend({"none": True})
-            chart.set_x_axis({"name": "Score range"})
-            chart.set_y_axis({"name": "Students", "major_gridlines": {"visible": True,
-                                                                       "line": {"color": "#E0E0E0"}}})
-            chart.set_size({"width": 560, "height": 300})
-            ws_final.insert_chart(0, sc + 3, chart)
+    if has_final:
+        _curve_and_letters(wb, ws_final, n, headers, len(id_cols) + export.index(sort_by), sort_by,
+                           ge._round_half_up(np.asarray(ge._as_array(final_vals[sort_by], n), dtype=float),
+                                             decimals),
+                           decimals, defined, rounded, bold, section)
 
     # ---------- Log (below the settings) ----------
     row = set_row + 2
@@ -527,8 +489,9 @@ def build_report(ds: ge.Dataset, res: ge.FormulaResult, formula: str, decimals: 
 
     block("About this report", info)
     sheets_desc = [("Exported Grades", "The app's results (the export(...) columns), rounded, in the order of the "
-                                       f"uploaded file, as fixed values; summary and distribution of {sort_by} "
-                                       "on the right.")]
+                                       f"uploaded file, as fixed values. Curved Grade and Letter Grade are "
+                                       f"formulas from {sort_by}, the curve and the letter scale on the right "
+                                       "(all editable), with stats, average GPA and charts.")]
     for i, ws in var_sheets.items():
         sheets_desc.append((ws.get_name(), f"How line {res.steps[i]['line']} is calculated for every student."))
     for src, ws in zip(sources, raw_sheets):
@@ -570,6 +533,165 @@ def build_report(ds: ge.Dataset, res: ge.FormulaResult, formula: str, decimals: 
 
     wb.close()
     return out.getvalue()
+
+
+# Letter-grade scale the Exported Grades sheet starts with (Purdue's grade points; cutoffs are editable).
+DEFAULT_SCALE = [("A+", 97, 4.0), ("A", 93, 4.0), ("A-", 90, 3.7), ("B+", 87, 3.3), ("B", 83, 3.0),
+                 ("B-", 80, 2.7), ("C+", 77, 2.3), ("C", 73, 2.0), ("C-", 70, 1.7), ("D+", 67, 1.3),
+                 ("D", 63, 1.0), ("D-", 60, 0.7), ("F", 0, 0.0)]
+SPARE_SCALE_ROWS = 5
+
+
+def letter_for(score: float, scale=DEFAULT_SCALE):
+    """The letter whose minimum is the highest one at or below the score ('' if none)."""
+    best = None
+    for letter, minimum, points in scale:
+        if score >= minimum and (best is None or minimum > best[1]):
+            best = (letter, minimum, points)
+    return best
+
+
+def _curve_and_letters(wb, ws, n, headers, final_idx, final_name, final_vals, decimals, defined,
+                       rounded, bold, section):
+    """Curved Grade and Letter Grade columns, plus an editable curve, letter scale, stats and charts."""
+    name = ws.get_name()
+    q = _q(name)
+    yellow = wb.add_format({"bg_color": "#FFF2CC", "border": 1, "border_color": "#BFBFBF"})
+    yellow_num = wb.add_format({"bg_color": "#FFF2CC", "border": 1, "border_color": "#BFBFBF", "num_format": "0.0"})
+    two = wb.add_format({"num_format": "0.00"})
+    pct = wb.add_format({"num_format": "0%"})
+    note = wb.add_format({"italic": True, "font_color": "#666666"})
+    fcol = xl_col_to_name(final_idx)
+    ccol_i, lcol_i = len(headers) - 2, len(headers) - 1
+    ccol, lcol = xl_col_to_name(ccol_i), xl_col_to_name(lcol_i)
+    curved_rng = f"${ccol}$2:${ccol}${n + 1}"
+    letter_rng = f"${lcol}$2:${lcol}${n + 1}"
+    sc = len(headers) + 1                       # first column of the side panel
+    A, B = xl_col_to_name(sc), xl_col_to_name(sc + 1)
+
+    def name_or_ref(wanted, ref):
+        if wanted.lower() in defined:
+            return ref
+        wb.define_name(wanted, f"={q}!{ref}")
+        defined.add(wanted.lower())
+        return wanted
+
+    # --- Curve inputs ---
+    ws.write_string(0, sc, "Curve (edit the yellow cells)", section)
+    ws.write_string(1, sc, "Add points", bold)
+    ws.write_number(1, sc + 1, 0, yellow)
+    ws.write_string(2, sc, "Multiply by", bold)
+    ws.write_number(2, sc + 1, 1, yellow)
+    ws.write_string(3, sc, "Maximum", bold)
+    ws.write_number(3, sc + 1, 100, yellow)
+    add = name_or_ref("Curve_Add", f"${B}$2")
+    mul = name_or_ref("Curve_Multiply", f"${B}$3")
+    cap = name_or_ref("Curve_Maximum", f"${B}$4")
+    ws.write_string(4, sc, f"Curved Grade = {final_name} × Multiply by + Add points, at most Maximum "
+                           "(leave Maximum empty for no limit)", note)
+
+    # --- Letter scale (editable, with spare rows) ---
+    top = 6
+    ws.write_string(top, sc, "Letter grades (edit the yellow cells; rows can be added in the empty ones)", section)
+    ws.write_row(top + 1, sc, ["Letter", "Minimum", "Grade points", "Count", "Share"], bold)
+    first, last = top + 2, top + 1 + len(DEFAULT_SCALE) + SPARE_SCALE_ROWS
+    L, M, P, S = (f"${xl_col_to_name(sc + k)}${first + 1}:${xl_col_to_name(sc + k)}${last + 1}" for k in range(4))
+    letters = name_or_ref("Scale_Letters", L)
+    mins = name_or_ref("Scale_Minimum", M)
+    points = name_or_ref("Scale_Points", P)
+
+    curved = np.minimum(np.asarray(final_vals, dtype=float), 100)   # default curve: none, at most 100
+    cached_letters = []
+    for v in curved:
+        hit = letter_for(v) if np.isfinite(v) else None
+        cached_letters.append(hit[0] if hit else "")
+    for i in range(len(DEFAULT_SCALE) + SPARE_SCALE_ROWS):
+        r = first + i
+        if i < len(DEFAULT_SCALE):
+            letter, minimum, gp = DEFAULT_SCALE[i]
+            ws.write_string(r, sc, letter, yellow)
+            ws.write_number(r, sc + 1, minimum, yellow_num)
+            ws.write_number(r, sc + 2, gp, yellow_num)
+            count = cached_letters.count(letter)
+        else:
+            for k in range(3):
+                ws.write_blank(r, sc + k, None, yellow)
+            count = ""
+        cell = f"{A}{r + 1}"
+        # SUMPRODUCT(--(range=cell)) counts exact matches (COUNTIF would treat * and ? in a letter as wildcards)
+        ws.write_formula(r, sc + 3, f'=IF({cell}="","",SUMPRODUCT(--({letter_rng}={cell})))', None, count)
+        share = (count / n) if count != "" and n else ""
+        ws.write_formula(r, sc + 4, f'=IF({cell}="","",{xl_col_to_name(sc + 3)}{r + 1}/COUNT({curved_rng}))',
+                         pct, share)
+
+    # --- Curved Grade and Letter Grade columns ---
+    for r in range(n):
+        row = r + 2
+        v = curved[r]
+        ws.write_formula(r + 1, ccol_i,
+                         f'=IF(ISNUMBER({fcol}{row}),ROUND(MIN(IF({cap}="",9E+99,{cap}),'
+                         f'{fcol}{row}*{mul}+{add}),{decimals}),"")', rounded, float(v) if np.isfinite(v) else "")
+        ws.write_formula(r + 1, lcol_i,
+                         f'=IF(ISNUMBER({ccol}{row}),IFERROR(INDEX({letters},MATCH(SUMPRODUCT(MAX(({mins}<={ccol}{row})'
+                         f'*({mins}<>"")*{mins})),{mins},0)),""),"")', None, cached_letters[r])
+
+    # --- Stats of the curved grade, average GPA ---
+    st_top = last + 2
+    ws.write_string(st_top, sc, "Summary of Curved Grade", section)
+    fin = curved[np.isfinite(curved)]
+    gpa = (sum(letter_for(v)[2] for v in fin if letter_for(v)) / len(fin)) if fin.size else 0
+    stats = [("Average", f"AVERAGE({curved_rng})", fin.mean() if fin.size else 0, two),
+             ("Median", f"MEDIAN({curved_rng})", float(np.median(fin)) if fin.size else 0, two),
+             ("Lowest", f"MIN({curved_rng})", fin.min() if fin.size else 0, two),
+             ("Highest", f"MAX({curved_rng})", fin.max() if fin.size else 0, two),
+             ("Students", f"COUNT({curved_rng})", len(fin), None),
+             ("Average GPA", f"IFERROR(SUMPRODUCT({S},{points})/COUNT({curved_rng}),\"\")", gpa, two)]
+    for i, (label, f, cv, fmt) in enumerate(stats, start=1):
+        ws.write_string(st_top + i, sc, label, bold)
+        ws.write_formula(st_top + i, sc + 1, "=" + f, fmt, float(cv))
+
+    # --- Score distribution of the curved grade (count table feeds the chart) ---
+    d_top = st_top + len(stats) + 2
+    ws.write_string(d_top, sc, "Distribution of Curved Grade", section)
+    ws.write_row(d_top + 1, sc, ["Score range", "Students"], bold)
+    lo = int(math.floor(fin.min() / 5) * 5) if fin.size else 0
+    lo = max(0, min(lo, 95))
+    edges = list(range(lo, 100, 5))
+    for i, e in enumerate(edges):
+        r = d_top + 2 + i
+        first_bin, last_bin = i == 0, i == len(edges) - 1
+        if last_bin:
+            label, f = f"{e}+", f'=COUNTIFS({curved_rng},">="&{e})'
+            cnt = int((fin >= e).sum())
+        elif first_bin:
+            label, f = f"below {e + 5}", f'=COUNTIFS({curved_rng},"<"&{e + 5})'
+            cnt = int((fin < e + 5).sum())
+        else:
+            label, f = f"{e}–{e + 5}", f'=COUNTIFS({curved_rng},">="&{e},{curved_rng},"<"&{e + 5})'
+            cnt = int(((fin >= e) & (fin < e + 5)).sum())
+        ws.write_string(r, sc, label)
+        ws.write_formula(r, sc + 1, f, None, cnt)
+    d_last = d_top + 1 + len(edges)
+    for k, w in enumerate([22, 10, 12, 10, 8]):
+        ws.set_column(sc + k, sc + k, w)
+
+    # --- Charts, to the right of the panel ---
+    def bar_chart(title, cats, vals, x_name):
+        ch = wb.add_chart({"type": "column"})
+        ch.add_series({"name": "Students", "categories": cats, "values": vals,
+                       "fill": {"color": "#83C9FF"}, "border": {"none": True}, "gap": 30})
+        ch.set_title({"name": title, "name_font": {"size": 12}})
+        ch.set_legend({"none": True})
+        ch.set_x_axis({"name": x_name})
+        ch.set_y_axis({"name": "Students", "major_gridlines": {"visible": True, "line": {"color": "#E0E0E0"}}})
+        ch.set_size({"width": 560, "height": 300})
+        return ch
+
+    ws.insert_chart(0, sc + 6, bar_chart("Distribution of Curved Grade",
+                                         [name, d_top + 2, sc, d_last, sc], [name, d_top + 2, sc + 1, d_last, sc + 1],
+                                         "Score range"))
+    ws.insert_chart(16, sc + 6, bar_chart("Letter grades", [name, first, sc, last, sc],
+                                          [name, first, sc + 3, last, sc + 3], "Letter"))
 
 
 def _cached(v) -> float | str:

@@ -122,14 +122,13 @@ def test_every_number_is_a_reference():
     a_vals = [eg.cell(row=r, column=hdr.index("A") + 1).value for r in (2, 3)]
     assert a_vals == pytest.approx(list(ge._round_half_up(res.values["A"], 3)))
     assert eg.cell(row=2, column=3).value == "012345678"
-    # summary and distribution to the right, as formulas over the A column, plus a chart
-    sc = len(hdr) + 1
-    col = xr.xl_col_to_name(hdr.index("A"))
-    assert eg.cell(row=1, column=sc + 1).value == "Summary of A"
-    assert eg.cell(row=2, column=sc + 2).value == f"=AVERAGE(${col}$2:${col}$3)"
-    assert eg.cell(row=9, column=sc + 1).value == "Score range"
-    assert eg.cell(row=10, column=sc + 2).value.startswith(f'=COUNTIFS(${col}$2:${col}$3,">="&')
-    assert len(eg._charts) == 1
+    # curve, letter scale, stats and charts to the right, as formulas over the Curved Grade column
+    assert hdr[-2:] == ["Curved Grade", "Letter Grade"]
+    col = xr.xl_col_to_name(len(hdr) - 2)
+    p = _panel(eg)
+    avg = eg.cell(row=p["Average"].row, column=p["Average"].column + 1).value
+    assert avg == f"=AVERAGE(${col}$2:${col}$3)"
+    assert len(eg._charts) == 2
     assert eg.auto_filter.ref == "A1:" + xr.xl_col_to_name(len(hdr) - 1) + "3"
 
 
@@ -215,14 +214,88 @@ def test_preset_report_recalculates(tmp_path, drop):
                       srcs=[{"name": SAMPLE.name, "data": SAMPLE.read_bytes(), "label": "Gradescope"}])
     wb = _recalc(data, tmp_path)
     assert _compare(ds, res, wb, 2) == 4 * len(ds.students)
-    # the summary next to Exported Grades is recalculated from the table's own values
+    # the summary next to Exported Grades is recalculated from the table's own values (no curve by default)
+    eg = wb["Exported Grades"]
+    p = _panel(eg)
+    get = lambda label: eg.cell(row=p[label].row, column=p[label].column + 1).value  # noqa: E731
+    final = ge._round_half_up(res.values["Final_Grade"], 2)
+    assert get("Average") == pytest.approx(final.mean()) and get("Median") == pytest.approx(np.median(final))
+    assert get("Students") == len(final)
+    assert get("Average GPA") == pytest.approx(np.mean([xr.letter_for(v)[2] for v in final]))
+    d = p["Score range"]
+    counts = [eg.cell(row=d.row + 1 + i, column=d.column + 1).value for i in range(30)]
+    counts = [c for c in counts if isinstance(c, (int, float))]
+    assert sum(counts) == len(final)
+    assert openpyxl.load_workbook(io.BytesIO(data)).defined_names["DROP"] is not None
+
+
+# ---------- curve and letter grades on Exported Grades ----------
+def _panel(eg):
+    """Find the side panel's cells by their labels."""
+    cells = {}
+    for row in eg.iter_rows():
+        for c in row:
+            if isinstance(c.value, str):
+                cells.setdefault(c.value, c)
+    return cells
+
+
+def test_curve_and_letter_columns_are_formulas_with_editable_inputs():
+    ds = dataset()
+    res, data = build(ds, "Final_Grade = Exam_1 + Quiz_1 / 2\nexport(Exam_1, Final_Grade)", decimals=2,
+                      sort_by="Final_Grade", ic=False)
+    wb = openpyxl.load_workbook(io.BytesIO(data))
     eg = wb["Exported Grades"]
     hdr = table_header(eg)
-    sc = len(hdr) + 1
+    assert hdr[-4:] == ["Exam_1", "Final_Grade", "Curved Grade", "Letter Grade"]
+    curved = eg.cell(row=2, column=len(hdr) - 1).value
+    assert curved.startswith("=IF(ISNUMBER(F2),ROUND(MIN(IF(Curve_Maximum=\"\",9E+99,Curve_Maximum),F2*Curve_Multiply+Curve_Add),2)")
+    assert "INDEX(Scale_Letters,MATCH(SUMPRODUCT(MAX((Scale_Minimum<=G2)" in eg.cell(row=2, column=len(hdr)).value
+    for nm in ("Curve_Add", "Curve_Multiply", "Curve_Maximum", "Scale_Letters", "Scale_Minimum", "Scale_Points"):
+        assert nm in wb.defined_names
+    p = _panel(eg)
+    assert p["Average GPA"] and p["Letter"] and len(eg._charts) == 2
+    cached = openpyxl.load_workbook(io.BytesIO(data), data_only=True)["Exported Grades"]
+    # Ann: 90 + 10/2 = 95 -> A ; Bob: 70.5 + 4 = 74.5 -> C
+    assert [cached.cell(row=r, column=len(hdr)).value for r in (2, 3)] == ["A", "C"]
+
+
+@pytest.mark.skipif(shutil.which("soffice") is None or not SAMPLE.exists(),
+                    reason="needs LibreOffice and the (uncommitted) sample export")
+def test_curve_and_letters_recalculate_after_editing_the_inputs(tmp_path):
+    """Change the curve and a cutoff in the workbook, let LibreOffice recalculate, compare with Python."""
+    ds = ge.build_dataset(ge.load_gradescope(SAMPLE.read_bytes()))
+    res, data = build(ds, ge.PRESET_ECE50024, decimals=2, sort_by="Final_Grade",
+                      srcs=[{"name": SAMPLE.name, "data": SAMPLE.read_bytes(), "label": "Gradescope"}])
+    wb = openpyxl.load_workbook(io.BytesIO(data))
+    eg = wb["Exported Grades"]
+    p = _panel(eg)
+    val = lambda label: eg.cell(row=p[label].row, column=p[label].column + 1)  # noqa: E731
+    val("Add points").value = 4
+    val("Multiply by").value = 1.02
+    # move the B cutoff from 83 to 81 and add a new "B*" row in a spare line at 82
+    b_row = [c for c in eg.iter_rows() for c in c if c.value == "B" and c.column == p["Letter"].column][0].row
+    eg.cell(row=b_row, column=p["Letter"].column + 1).value = 81
+    spare = p["Letter"].row + 1 + len(xr.DEFAULT_SCALE)
+    eg.cell(row=spare, column=p["Letter"].column).value = "B*"
+    eg.cell(row=spare, column=p["Letter"].column + 1).value = 82.5
+    eg.cell(row=spare, column=p["Letter"].column + 2).value = 3.1
+    path = tmp_path / "edited.xlsx"
+    wb.save(path)
+    out = _recalc(path.read_bytes(), tmp_path)["Exported Grades"]
+    scale = [(lt, (81 if lt == "B" else m), g) for lt, m, g in xr.DEFAULT_SCALE] + [("B*", 82.5, 3.1)]
     final = ge._round_half_up(res.values["Final_Grade"], 2)
-    assert eg.cell(row=2, column=sc + 2).value == pytest.approx(final.mean())
-    assert eg.cell(row=3, column=sc + 2).value == pytest.approx(np.median(final))
-    assert eg.cell(row=6, column=sc + 2).value == len(final)
-    counts = [eg.cell(row=10 + i, column=sc + 2).value for i in range(len(ge.histogram(final)))]
-    assert counts == ge.histogram(final)["Students"].tolist() and sum(counts) == len(final)
-    assert openpyxl.load_workbook(io.BytesIO(data)).defined_names["DROP"] is not None
+    exp_curved = ge._round_half_up(np.minimum(final * 1.02 + 4, 100), 2)
+    hdr = table_header(out)
+    got_c = [out.cell(row=r + 2, column=len(hdr) - 1).value for r in range(len(final))]
+    got_l = [out.cell(row=r + 2, column=len(hdr)).value for r in range(len(final))]
+    assert got_c == pytest.approx(list(exp_curved))
+    exp_l = [xr.letter_for(v, scale)[0] for v in exp_curved]
+    assert got_l == exp_l
+    p2 = _panel(out)
+    gpa = out.cell(row=p2["Average GPA"].row, column=p2["Average GPA"].column + 1).value
+    assert gpa == pytest.approx(np.mean([xr.letter_for(v, scale)[2] for v in exp_curved]))
+    counts = {out.cell(row=r, column=p2["Letter"].column).value: out.cell(row=r, column=p2["Letter"].column + 3).value
+              for r in range(p2["Letter"].row + 1, p2["Letter"].row + 1 + len(xr.DEFAULT_SCALE) + 1)}
+    assert sum(v for v in counts.values() if isinstance(v, (int, float))) == len(final)
+    assert counts["B*"] == exp_l.count("B*")
