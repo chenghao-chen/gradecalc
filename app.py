@@ -1,334 +1,333 @@
-import streamlit as st
-import pandas as pd
+import hashlib
+import sys
+from datetime import datetime
+
 import numpy as np
-import re
-import io
-import traceback
-from streamlit_ace import st_ace
+import pandas as pd
+import streamlit as st
 
-st.set_page_config(page_title="Universal Grade Calculator", layout="wide")
-st.title("🎓 Universal Grade Calculator")
+import excel_report
+import grade_engine as ge
 
-# ==========================================
-# HELPER FUNCTIONS
-# ==========================================
-def clean_var_name(name):
-    """Safely converts messy CSV headers into Python-safe variable names."""
-    name = str(name).replace('%', 'pct')
-    clean = re.sub(r'\W+', '_', name.strip())
-    clean = clean.strip('_')
-    # Prevent Python syntax errors if the column starts with a number
-    if re.match(r'^\d', clean):
-        clean = 'var_' + clean
-    return clean
+try:
+    from streamlit_ace import st_ace
+    HAS_ACE = True
+except ImportError:  # the plain editor still works without the package
+    HAS_ACE = False
 
-def to_excel(df):
-    """Converts a dataframe to an Excel file in memory."""
-    output = io.BytesIO()
-    with pd.ExcelWriter(output, engine='openpyxl') as writer:
-        df.to_excel(writer, index=False, sheet_name='Final Grades')
-    return output.getvalue()
+# True when running as a web page (stlite / Pyodide): Python runs inside the browser tab.
+IN_BROWSER = sys.platform == "emscripten"
 
-# --- INITIALIZE SESSION STATE ---
-if 'gs_df' not in st.session_state:
-    st.session_state.gs_df = pd.DataFrame()
-if 'ic_df' not in st.session_state:
-    st.session_state.ic_df = pd.DataFrame()
+
+def now_text() -> str:
+    if IN_BROWSER:
+        from js import Date  # the browser's clock and time zone
+        return str(Date.new().toLocaleString())
+    return datetime.now().strftime("%Y-%m-%d %H:%M")
+
+
+st.set_page_config(page_title="Grade Calculator", page_icon="🎓", layout="wide")
 
 # ==========================================
-# STEP 1: GRADESCOPE DATA
+# STATE
 # ==========================================
-st.header("Step 1: Gradescope Data")
-gs_file = st.file_uploader("Upload Gradescope CSV", type=['csv'])
+DEFAULTS = {
+    "formula": "",          # the formula text (source of truth for both editors)
+    "editor_version": 0,    # bumped when the formula is replaced, so the editor reloads it
+    "result": None,         # last successful calculation
+    "error": None,          # last formula error
+    "data_sig": None,       # which uploads the formula/result belong to
+}
+for k, v in DEFAULTS.items():
+    st.session_state.setdefault(k, v)
 
-selected_gs_items = []
-if gs_file:
-    df_gs = pd.read_csv(gs_file)
-    if 'Email' in df_gs.columns:
-        df_gs['Email'] = df_gs['Email'].str.lower().str.strip()
-    
-    st.session_state.gs_df = df_gs
-    
-    all_gs_cols = [c for c in df_gs.columns if 'Max Points' not in c and 'Lateness' not in c and 'Submission Time' not in c]
-    selected_gs_items = st.multiselect(
-        "Select the columns that represent Grade Items:", 
-        options=all_gs_cols,
-        default=[c for c in all_gs_cols if 'Exam' in c or 'Quiz' in c or 'Project' in c]
+
+def footer():
+    st.divider()
+    st.caption("Grade Calculator · by Ryan Chen")
+
+
+def finish():
+    """End the page here, keeping the authorship line at the bottom."""
+    footer()
+    st.stop()
+
+
+def set_formula(text: str):
+    st.session_state.formula = text
+    st.session_state.editor_version += 1
+
+
+@st.cache_data(show_spinner=False)
+def load_data(gs_bytes: bytes, ic_bytes: bytes | None):
+    gs = ge.load_gradescope(gs_bytes)
+    ic, possible = ge.load_iclicker(ic_bytes) if ic_bytes else (None, None)
+    return ge.build_dataset(gs, ic, possible)
+
+
+# ==========================================
+# SIDEBAR: quick guide + function reference
+# ==========================================
+with st.sidebar:
+    st.header("How it works")
+    st.markdown(
+        "1. **Upload** your Gradescope CSV (and iClicker CSV, if you use it).\n"
+        "2. **Check** the data warnings.\n"
+        "3. **Write** the grading formula: one `Name = ...` per line.\n"
+        "4. **Calculate**, review, and download.\n\n"
+        + ("Everything runs inside this browser tab; uploaded files never leave your computer."
+           if IN_BROWSER else "Everything runs on this computer; no student data leaves it.")
     )
-    
-    if selected_gs_items:
-        max_points_data = []
-        for item in selected_gs_items:
-            max_col = f"{item} - Max Points"
-            max_val = df_gs[max_col].dropna().iloc[0] if max_col in df_gs.columns and not df_gs[max_col].dropna().empty else "Unknown"
-            
-            max_points_data.append({
-                "Original Column": item, 
-                "Formula Variable": clean_var_name(item),
-                "Max Points": max_val
-            })
-            
-        st.write("**Detected Gradescope Variables & Max Points:**")
-        # astype(str) prevents Arrow crashes if data mixes strings/floats/percentages
-        st.dataframe(pd.DataFrame(max_points_data).astype(str), hide_index=True)
-
-# ==========================================
-# STEP 2: ICLICKER DATA
-# ==========================================
-st.header("Step 2: iClicker Data (Optional)")
-ic_file = st.file_uploader("Upload iClicker CSV", type=['csv'])
-
-selected_ic_items = []
-if ic_file:
-    df_ic_raw = pd.read_csv(ic_file)
-    
-    # Grab "Possible Points" row for iClicker Max Points mapping
-    possible_points_dict = {}
-    possible_row = df_ic_raw[df_ic_raw.iloc[:, 0].astype(str).str.contains("Possible", case=False, na=False)]
-    if not possible_row.empty:
-        for col in df_ic_raw.columns:
-            val = possible_row[col].values[0]
-            possible_points_dict[col] = val if pd.notna(val) else "Unknown"
-
-    df_ic = df_ic_raw.copy()
-    if 'Email' in df_ic.columns:
-        df_ic = df_ic[df_ic['Email'].notna()]
-        df_ic['Email'] = df_ic['Email'].str.lower().str.strip()
-        
-    st.session_state.ic_df = df_ic
-    
-    selected_ic_items = st.multiselect(
-        "Select the iClicker columns to use as Grade Items:", 
-        options=[c for c in df_ic.columns if c not in ['Name', 'Email', 'Student ID']],
-        default=[c for c in df_ic.columns if 'Quiz' in c or 'Total' in c]
+    st.subheader("Rules")
+    st.markdown(
+        "- Blank scores count as **0**.\n"
+        "- Use `+ - * / **`, brackets, and comparisons (`>`, `>=`, `==`).\n"
+        "- A line continues inside brackets, or after a `\\` at its very end.\n"
+        "- `#` starts a comment.\n"
+        "- The **Functions** tab next to the editor lists every function."
     )
-    
-    if selected_ic_items:
-        ic_vars = []
-        for item in selected_ic_items:
-            max_val = possible_points_dict.get(item, "Unknown")
-            ic_vars.append({
-                "Original Column": item, 
-                "Formula Variable": clean_var_name(item),
-                "Max Points": max_val
-            })
-            
-        st.write("**Detected iClicker Variables & Max Points:**")
-        st.dataframe(pd.DataFrame(ic_vars).astype(str), hide_index=True)
+    st.divider()
+    if st.button("Start over", width="stretch"):
+        for k in list(st.session_state.keys()):
+            del st.session_state[k]
+        st.cache_data.clear()
+        st.rerun()
+
+st.title("🎓 Grade Calculator")
+st.caption("Merge Gradescope and iClicker exports, apply your grading formula, and export the final roster.")
 
 # ==========================================
-# STEP 3: MERGE & FORMULA ENGINE
+# STEP 1: UPLOAD
 # ==========================================
-if not st.session_state.gs_df.empty:
-    st.header("Step 3: Define Grading Formula")
-    
-    # 1. Merge datasets
-    if not st.session_state.ic_df.empty:
-        if 'Email' in st.session_state.ic_df.columns and 'Email' in st.session_state.gs_df.columns:
-            merged_df = pd.merge(st.session_state.gs_df, st.session_state.ic_df, on='Email', how='outer')
-        else:
-            st.error("❌ The iClicker dataset is missing an 'Email' column. Cannot merge data.")
-            st.stop()
-    else:
-        merged_df = st.session_state.gs_df.copy()
-        
-    # 2. Guarantee Unique Variable Names (Prevents pd.to_numeric duplicate crashes)
-    new_columns = []
-    seen = set()
-    for col in merged_df.columns:
-        base_name = clean_var_name(col)
-        if base_name in seen:
-            i = 1
-            while f"{base_name}_{i}" in seen:
-                i += 1
-            base_name = f"{base_name}_{i}"
-        seen.add(base_name)
-        new_columns.append(base_name)
-        
-    merged_df.columns = new_columns
-    
-    # 3. Ensure numeric types for all math columns
-    for col in merged_df.columns:
-        if col not in ['First_Name', 'Last_Name', 'Email', 'Name', 'SID']:
-            merged_df[col] = pd.to_numeric(merged_df[col], errors='coerce').fillna(0)
+st.header("1 · Upload")
+c1, c2 = st.columns(2)
+with c1:
+    gs_file = st.file_uploader("Gradescope CSV (required)", type=["csv"], key="gs_upload")
+with c2:
+    ic_file = st.file_uploader("iClicker CSV (optional)", type=["csv"], key="ic_upload")
 
-    # 4. Generate Autocomplete Seed (Restricted to selected variables only)
-    gs_vars = [clean_var_name(item) for item in selected_gs_items]
-    ic_vars = [clean_var_name(item) for item in selected_ic_items] if ic_file else []
-    math_keywords = ["sum", "max", "min", "abs", "round", "drop_lowest", "export"]
-    
-    all_allowed_vars = sorted(list(set(gs_vars + ic_vars + math_keywords)))
-    available_vars_str = ", ".join(all_allowed_vars)
-    autocomplete_seed = f"# --- VALID VARIABLES & KEYWORDS --- \n# {available_vars_str}\n\n"
-    
-    default_formula = """# Write your formulas here (Autocomplete is ON!):
-# Drops the 6 lowest scores among all 31 quizzes (excluding first two weeks, 4 quizzes)
-Attendance_total = drop_lowest(6,\
-    Quiz_06_Optimization, Quiz_07_Gradient, Quiz_08_Hypothesis, Quiz_09_Separable, \
-    Quiz_10_Bayesian, Quiz_11_False_Alarm, Quiz_12_MLE, Quiz_13_Connection, \
-    Quiz_14_Perturbation, Quiz_15_Attack, Quiz_16_Min_Max, Quiz_17_Defense, \
-    Quiz_18_VAE, Quiz_20_Reparameterization, Quiz_21_DDPM_Building_Block, \
-    Quiz_22_DDMP_ELBO, Quiz_23_DDPM_Training, Quiz_24_CLIP, Quiz_25_Transformer,\
-    Quiz_26_Application, Quiz_27_Score_Langevin, Quiz_28_Score_Matching, \
-    Quiz_29_Inverse, Quiz_30_Training, Quiz_31_Probability, Quiz_32_PAC, \
-    Quiz_33_Growth, Quiz_34_VC, Quiz_35_Bias, Quiz_36_Overfit, Quiz_37_Regularization\
-)
+if not gs_file:
+    st.info("Upload a Gradescope export to begin. In Gradescope: **Assignments → Download Grades → Download CSV**.")
+    finish()
 
-Attendance = 50+0.5*Attendance_total
-Exams_Total = max(Exam_1, Exam_1_Make_up) + max(Exam_2, Exam_2_Make_up) +max(Exam_3, Exam_3_Make_up)
-Day_One = max(Day_One_Exam, Day_One_Exam_Makeup)*100/6
+gs_bytes = gs_file.getvalue()
+ic_bytes = ic_file.getvalue() if ic_file else None
+try:
+    ds = load_data(gs_bytes, ic_bytes)
+except Exception as e:  # unreadable or unexpected file
+    st.error(f"Couldn't read the upload: {e}")
+    finish()
 
+data_sig = hashlib.sha1(gs_bytes + b"|" + (ic_bytes or b"")).hexdigest()
+if st.session_state.data_sig != data_sig:
+    # New data: old results no longer apply. Keep the user's formula if they wrote one.
+    st.session_state.data_sig = data_sig
+    st.session_state.result = None
+    st.session_state.error = None
+    if not st.session_state.formula.strip():
+        set_formula(ge.starter_formula(ds))
 
-Project = Project_Initial_Submission+Project_Final_Submission_Part_1_Research_paper+Project_Final_Submission_Part_2_LLM_reflection_report
+n_students = len(ds.students)
+summary = ge.item_summary(ds)
+m1, m2, m3 = st.columns(3)
+m1.metric("Students", n_students)
+m2.metric("Grade items", len(ds.items))
+m3.metric("Items to check", int((summary["Check"] != "").sum()) if len(summary) else 0)
 
-Final_Grade = 0.02*Day_One+0.18 * Attendance + 0.2 * (Exams_Total+Project) + Course_Evaluation_Bonus
+# ==========================================
+# STEP 2: CHECK DATA
+# ==========================================
+st.header("2 · Check the data")
+for note in ds.notes:
+    st.warning(note)
+if len(summary):
+    empty = summary.loc[summary["Blank"] == n_students, "Variable"].tolist()
+    if empty:
+        st.warning("**No scores at all** (everyone would get 0 if you use these): "
+                   + ", ".join(f"`{v}`" for v in empty))
+    partly = summary[(summary["Blank"] > 0) & (summary["Blank"] < n_students)]
+    if len(partly):
+        st.info(f"{len(partly)} item(s) have some blank scores, which count as 0. "
+                "Excused work should be handled in the formula or entered in Gradescope.")
+    late = summary[summary["Late"] > 0]
+    if len(late):
+        st.info(f"{len(late)} item(s) have late submissions. Late work counts at full credit unless "
+                "your formula or Gradescope applies a penalty.")
+    if "SID" in ds.students.columns:
+        st.caption("SIDs are kept as text, so leading zeros (e.g. 012345678) are preserved.")
 
-export(Attendance, Exams_Total, Project, Final_Grade)
-"""
-
-    st.info("💡 **Formula Builder:** Start typing a variable name below and the editor will **autocomplete** it for you.")
-    
-    with st.container():
-        formulas = st_ace(
-            value=autocomplete_seed + default_formula,
-            language='python',
-            theme='chrome',
-            keybinding='vscode',
-            show_gutter=True,
-            auto_update=True,
-            height=500,
-            wrap=True
+    with st.expander("All grade items", expanded=False):
+        query = st.text_input("Filter", placeholder="Type part of a name, e.g. quiz", key="item_filter")
+        shown = summary
+        if query:
+            mask = summary["Variable"].str.contains(query, case=False) | summary["Column"].str.contains(query, case=False)
+            shown = summary[mask]
+        st.dataframe(
+            shown, hide_index=True, width="stretch",
+            column_config={
+                "Variable": st.column_config.TextColumn("Formula name", help="Use this name in your formula"),
+                "Column": st.column_config.TextColumn("Original column"),
+                "Max points": st.column_config.NumberColumn(format="%g"),
+                "Average": st.column_config.NumberColumn(format="%.2f"),
+            },
         )
-    
-    if st.button("🧮 Calculate Final Grades"):
-        try:
-            # --- PREPARE MATH ENVIRONMENT ---
-            context = {col: merged_df[col] for col in merged_df.columns}
-            # Create custom functions to handle multiple arguments
-            def safe_max(*args):
-                if not args: return 0
-                return np.max(np.nan_to_num(np.array(args), nan=0.0), axis=0)
 
-            def safe_min(*args):
-                if not args: return 0
-                return np.min(np.nan_to_num(np.array(args), nan=0.0), axis=0)
+# ==========================================
+# STEP 3: FORMULA
+# ==========================================
+st.header("3 · Grading formula")
 
-            context['max'] = safe_max
-            context['min'] = safe_min
-            context['abs'] = np.abs
-            context['np'] = np
-            context['export_list'] = [] # Stores user requested export columns
-            
-            def drop_lowest(k, *args):
-                """Safely drops the lowest k scores across all students."""
-                if not args: return 0
-                data = np.nan_to_num(np.array(args), nan=0.0) # Prevents NoneType errors
-                k_int = int(k)
-                if k_int >= data.shape[0]: return np.zeros(data.shape[1])
-                sorted_data = np.sort(data, axis=0)
-                return np.sum(sorted_data[k_int:], axis=0)
-            
-            context['drop_lowest'] = drop_lowest
-            
-            # --- PROCESS MULTILINE FORMULAS (Safely handle trailing spaces on \) ---
-            raw_lines = formulas.split('\n')
-            processed_lines = []
-            buffer = ""
-            for line in raw_lines:
-                clean_line = line.strip()
-                if clean_line.endswith('\\'):
-                    buffer += clean_line[:-1].strip() + " "
-                else:
-                    processed_lines.append(buffer + clean_line)
-                    buffer = ""
+tools = st.columns([1, 1, 1, 2])
+with tools[0]:
+    preset_help = ("Replace the editor contents with the ECE 50024 grading formula"
+                   if ge.preset_name(ds) == "ECE 50024"
+                   else "Replace the editor contents with a template built from your columns")
+    if st.button("Insert preset formula", width="stretch", help=preset_help):
+        set_formula(ge.starter_formula(ds))
+        st.rerun()
+with tools[1]:
+    st.download_button("Save formula (.txt)", data=st.session_state.formula.encode("utf-8"),
+                       file_name="grading_formula.txt", mime="text/plain", width="stretch")
+with tools[2]:
+    with st.popover("Load formula", width="stretch"):
+        loaded = st.file_uploader("Formula file", type=["txt", "py"], key="formula_upload",
+                                  label_visibility="collapsed")
+        if loaded is not None and st.button("Use this file", key="use_loaded"):
+            set_formula(loaded.getvalue().decode("utf-8", errors="replace"))
+            st.rerun()
+with tools[3]:
+    use_plain = not HAS_ACE or st.toggle("Plain text editor", value=False,
+                                         help="Use this if the code editor doesn't load in your browser")
 
-            user_created_vars = []
-            
-            # --- EXECUTION LOOP ---
-            for line in processed_lines:
-                line = line.strip()
-                if not line or line.startswith('#'): continue
-                
-                # Intercept the 'export()' command
-                if line.startswith('export('):
-                    inner_text = line[line.find('(')+1 : line.rfind(')')]
-                    context['export_list'] = [v.strip() for v in inner_text.split(',')]
-                    continue 
-                
-                # Standard Math Evaluation
-                if '=' in line:
-                    var_name, expression = line.split('=', 1)
-                    var_name = var_name.strip()
-                    
-                    # Wrap the eval in its own try/except so we know EXACTLY which line failed
-                    try:
-                        result = eval(expression, {"__builtins__": None}, context)
-                    except Exception as inner_e:
-                        # If a specific formula fails, raise a custom error with the exact text
-                        raise RuntimeError(f"Failed while calculating `{var_name}`.\nEquation: `{expression}`\nError: {str(inner_e)}")
-                    context[var_name] = result
-                    merged_df[var_name] = result
-                    user_created_vars.append(var_name)
-            
-            st.success("✅ Grades calculated successfully!")
-            
-            # ==========================================
-            # STEP 4: REVIEW & DOWNLOAD
-            # ==========================================
-            st.header("Step 4: Review and Download")
-            
-            if not user_created_vars:
-                st.warning("No custom variables detected. Did you write an equation like `Final_Grade = ...`?")
-                user_created_vars = merged_df.columns.tolist()
-            
-            # User tags the ultimate Final Grade
-            final_grade_target = st.selectbox(
-                "🎯 Which variable represents the ultimate Final Grade?", 
-                options=user_created_vars,
-                index=len(user_created_vars)-1 if user_created_vars else 0
-            )
-            
-            # Determine Final Export Columns
-            identity_cols = ['First_Name', 'Last_Name', 'Email', 'SID']
-            identity_cols = [c for c in identity_cols if c in merged_df.columns]
+ed_col, ref_col = st.columns([2, 1])
+with ed_col:
+    ver = st.session_state.editor_version
+    if use_plain or not HAS_ACE:
+        text = st.text_area("Formula", value=st.session_state.formula, height=460,
+                            key=f"formula_text_{ver}", label_visibility="collapsed")
+    else:
+        text = st_ace(value=st.session_state.formula, language="python", theme="chrome",
+                      keybinding="vscode", show_gutter=True, auto_update=True, height=460,
+                      wrap=False, font_size=14, key=f"formula_ace_{ver}")
+    if text is not None and text != st.session_state.formula:
+        st.session_state.formula = text
+    st.caption("Autocomplete suggests names already in the editor. Every variable name is listed on the right.")
 
-            if context.get('export_list'):
-                # Prioritize explicit export() function
-                export_cols = identity_cols + context['export_list']
-            else:
-                # Default behavior: Identity -> Raw Items -> Computed -> Final Grade
-                selected_items_cleaned = [clean_var_name(c) for c in selected_gs_items]
-                if ic_file:
-                    selected_items_cleaned += [clean_var_name(c) for c in selected_ic_items]
-                intermediate_vars = [v for v in user_created_vars if v != final_grade_target]
-                export_cols = identity_cols + selected_items_cleaned + intermediate_vars + [final_grade_target]
+with ref_col:
+    tab_vars, tab_funcs = st.tabs(["Variables", "Functions"])
+    with tab_vars:
+        vq = st.text_input("Search variables", placeholder="e.g. exam", key="var_search")
+        vt = summary[["Variable", "Max points", "Blank"]] if len(summary) else summary
+        if vq and len(vt):
+            vt = vt[summary["Variable"].str.contains(vq, case=False) | summary["Column"].str.contains(vq, case=False)]
+        st.dataframe(vt, hide_index=True, width="stretch", height=380,
+                     column_config={"Max points": st.column_config.NumberColumn(format="%g")})
+    with tab_funcs:
+        for sig, doc in ge.FUNCTION_DOCS.items():
+            st.markdown(f"`{sig}` — {doc}")
 
-            # Final Cleanup: Remove duplicates and non-existent columns from export
-            export_cols = [c for c in list(dict.fromkeys(export_cols)) if c in merged_df.columns]
-            
-            final_export_df = merged_df[export_cols].copy()
+if st.button("🧮 Calculate grades", type="primary", width="stretch"):
+    try:
+        res = ge.run_formula(st.session_state.formula, ge.formula_inputs(ds), n_students)
+        table = ge.build_results(ds, res)
+        computed = [c for c in table.columns if c not in ds.students.columns]
+        if not computed:
+            raise ge.FormulaError("The formula doesn't compute anything yet. Add a line like "
+                                  "`Final_Grade = 0.5 * Exam_1 + 0.5 * Exam_2`.")
+        st.session_state.result = {"table": table, "warnings": res.warnings, "columns": computed,
+                                   "formula": st.session_state.formula, "res": res,
+                                   "when": now_text()}
+        st.session_state.error = None
+    except ge.FormulaError as e:
+        st.session_state.error = str(e)
+        st.session_state.result = None
 
-            st.write(f"### Final Roster (Sorted by `{final_grade_target}`)")
-            st.dataframe(final_export_df.sort_values(by=final_grade_target, ascending=False), use_container_width=True)
-            
-            # --- DOWNLOAD BUTTONS ---
-            col1, col2 = st.columns(2)
-            with col1:
-                csv_data = final_export_df.to_csv(index=False).encode('utf-8')
-                st.download_button("⬇️ Download as CSV", data=csv_data, file_name="Final_Grades.csv", mime="text/csv", use_container_width=True)
-            with col2:
-                xlsx_data = to_excel(final_export_df)
-                st.download_button("⬇️ Download as Excel (.xlsx)", data=xlsx_data, file_name="Final_Grades.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
+if st.session_state.error:
+    st.error(f"**Formula problem.** {st.session_state.error}")
 
-        except Exception as e:
-            # --- UPGRADED ERROR HANDLER ---
-            st.error(f"⚠️ **Formula Error:** {str(e)}")
-            
-            # Creates a collapsible dropdown with the full Python stack trace
-            with st.expander("🐛 View Full Developer Traceback"):
-                st.code(traceback.format_exc(), language="python")
-                
-            st.warning("💡 **Debugging Tips:**\n"
-                       "* Did you misspell a variable?\n"
-                       "* Did you leave a space after a backslash (`\\`)?\n"
-                       "* Is one of your selected Grade Items completely empty?")
+# ==========================================
+# STEP 4: RESULTS
+# ==========================================
+result = st.session_state.result
+if result is None:
+    finish()
+
+st.header("4 · Results")
+if result["formula"] != st.session_state.formula:
+    st.warning("The formula has changed since these results were calculated. Press **Calculate grades** again.")
+for w in result["warnings"]:
+    st.warning(w)
+
+table: pd.DataFrame = result["table"]
+computed = result["columns"]
+default_final = "Final_Grade" if "Final_Grade" in computed else computed[-1]
+if st.session_state.get("final_col") not in computed:
+    st.session_state.final_col = default_final
+final_col = st.selectbox("Final grade column", computed, key="final_col",
+                         help="Used for the summary, the chart and the default sort order")
+
+vals = table[final_col].to_numpy(dtype=float)
+finite = vals[np.isfinite(vals)]
+s1, s2, s3, s4 = st.columns(4)
+if finite.size:
+    s1.metric("Average", f"{finite.mean():.2f}")
+    s2.metric("Median", f"{np.median(finite):.2f}")
+    s3.metric("Lowest", f"{finite.min():.2f}")
+    s4.metric("Highest", f"{finite.max():.2f}")
+    with st.expander("Distribution", expanded=True):
+        st.bar_chart(ge.histogram(vals), y="Students", height=220)
+
+decimals = st.number_input("Decimal places (display and download)", min_value=0, max_value=6, value=2, step=1)
+display = table.copy()
+for c in computed:
+    display[c] = ge._round_half_up(display[c].to_numpy(dtype=float), decimals)
+
+search = st.text_input("Find a student", placeholder="Name, email or SID", key="student_search")
+view = display
+if search:
+    id_cols = [c for c in ds.students.columns if c in display.columns]
+    mask = np.zeros(len(display), dtype=bool)
+    for c in id_cols:
+        mask |= display[c].fillna("").str.contains(search, case=False, regex=False).to_numpy()
+    view = display[mask]
+view = view.sort_values(final_col, ascending=False, na_position="last")
+st.dataframe(
+    view, hide_index=True, width="stretch",
+    column_config={c: st.column_config.NumberColumn(format=f"%.{decimals}f") for c in computed},
+)
+st.caption(f"Showing {len(view)} of {len(display)} students, sorted by {final_col} (highest first). "
+           "Click a column header to sort differently.")
+
+# ---- Downloads ----
+st.subheader("Download")
+info = [
+    ("App version", ge.APP_VERSION),
+    ("Calculated", result["when"]),
+    ("Gradescope file", f"{gs_file.name} (SHA-256 {ge.file_fingerprint(gs_bytes)})"),
+    ("iClicker file", f"{ic_file.name} (SHA-256 {ge.file_fingerprint(ic_bytes)})" if ic_file else "none"),
+    ("Students", str(n_students)),
+    ("Blank scores", "counted as 0"),
+    ("Rounding", f"{decimals} decimal places, .5 rounds up, on Final Grades only (Calculation is unrounded)"),
+    ("Sorted by", f"{final_col}, highest first"),
+] + [("Warning", w) for w in result["warnings"]] + [("Data note", n) for n in ds.notes]
+d1, d2 = st.columns(2)
+download = display.sort_values(final_col, ascending=False, na_position="last")
+with d1:
+    st.download_button("⬇️ Download Excel report (.xlsx)",
+                       data=excel_report.build_report(
+                           ds, result["res"], result["formula"], int(decimals), final_col, info,
+                           [{"name": gs_file.name, "data": gs_bytes, "label": "Gradescope"}]
+                           + ([{"name": ic_file.name, "data": ic_bytes, "label": "iClicker"}] if ic_file else [])),
+                       file_name="Final_Grades.xlsx",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                       width="stretch", type="primary")
+with d2:
+    st.download_button("⬇️ Download CSV (grades only)", data=download.to_csv(index=False).encode("utf-8-sig"),
+                       file_name="Final_Grades.csv", mime="text/csv", width="stretch")
+st.caption("The Excel report shows how every grade was calculated, all by cell reference: **Final Grades** on "
+           "the left, then one sheet per formula line (e.g. Project, with the columns it adds up), then your "
+           "uploaded files unchanged (named after the files), and **Settings & log** on the right (settings such "
+           "as DROP, file fingerprints, rules, functions used and the formula). Click any cell to trace it back. "
+           "Excel drops leading zeros from SIDs when it opens a CSV; the .xlsx keeps them.")
+
+footer()

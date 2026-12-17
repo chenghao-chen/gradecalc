@@ -13,3 +13,8 @@ __pycache__/
 venv/
 env/
 .venv/
+
+# Build outputs
+build/
+dist/
+.build-venv/
