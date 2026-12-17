@@ -30,7 +30,10 @@
     mount(
       {
         entrypoint: "app.py",
-        requirements: ["openpyxl", "xlsxwriter", "streamlit-ace"],
+        // Exact versions, so a new release can't change what runs on this page.
+        // The three hashed .js files next to this page are streamlit-ace 0.1.1's Python colouring,
+        // editor theme and VS Code keys, which the editor loads from the page's folder.
+        requirements: ["openpyxl==3.1.5", "xlsxwriter==3.2.9", "streamlit-ace==0.1.1"],
         files: Object.fromEntries(files.map((f) => [f, { url: "./" + f + fresh }])),
         streamlitConfig: { "client.toolbarMode": "viewer", "browser.gatherUsageStats": false },
       },
