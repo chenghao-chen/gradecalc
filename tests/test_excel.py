@@ -124,10 +124,11 @@ def test_every_number_is_a_reference():
     assert eg.cell(row=2, column=3).value == "012345678"
     # curve, letter scale, stats and charts to the right, as formulas over the Curved Grade column
     assert hdr[-2:] == ["Curved Grade", "Letter Grade"]
-    col = xr.xl_col_to_name(len(hdr) - 2)
     p = _panel(eg)
-    avg = eg.cell(row=p["Average"].row, column=p["Average"].column + 1).value
-    assert avg == f"=AVERAGE(${col}$2:${col}$3)"
+    raw_col, cur_col = xr.xl_col_to_name(hdr.index("A")), xr.xl_col_to_name(len(hdr) - 2)
+    raw_t, cur_t = p["Stats of A"], p["Stats of Curved Grade"]
+    assert eg.cell(row=raw_t.row + 1, column=raw_t.column + 1).value == f"=AVERAGE(${raw_col}$2:${raw_col}$3)"
+    assert eg.cell(row=cur_t.row + 1, column=cur_t.column + 1).value == f"=AVERAGE(${cur_col}$2:${cur_col}$3)"
     assert len(eg._charts) == 2
     assert eg.auto_filter.ref == "A1:" + xr.xl_col_to_name(len(hdr) - 1) + "3"
 
@@ -222,14 +223,21 @@ def test_preset_report_recalculates(tmp_path, drop):
     assert get("Average") == pytest.approx(final.mean()) and get("Median") == pytest.approx(np.median(final))
     assert get("Students") == len(final)
     assert get("Average GPA") == pytest.approx(np.mean([xr.letter_for(v)[2] for v in final]))
-    d = p["Score range"]
-    counts = [eg.cell(row=d.row + 1 + i, column=d.column + 1).value for i in range(30)]
-    counts = [c for c in counts if isinstance(c, (int, float))]
-    assert sum(counts) == len(final)
+    assert sum(_hist_counts(eg, p["Stats of Final_Grade"])) == len(final)
+    assert sum(_hist_counts(eg, p["Stats of Curved Grade"])) == len(final)
     assert openpyxl.load_workbook(io.BytesIO(data)).defined_names["DROP"] is not None
 
 
 # ---------- curve and letter grades on Exported Grades ----------
+def _hist_counts(ws, title_cell):
+    """Counts of the histogram table beside a stats block (stops at the first empty row)."""
+    out, r = [], title_cell.row + 1
+    while ws.cell(row=r, column=title_cell.column + 3).value is not None:
+        out.append(ws.cell(row=r, column=title_cell.column + 4).value)
+        r += 1
+    return out
+
+
 def _panel(eg):
     """Find the side panel's cells by their labels."""
     cells = {}
@@ -249,12 +257,13 @@ def test_curve_and_letter_columns_are_formulas_with_editable_inputs():
     hdr = table_header(eg)
     assert hdr[-4:] == ["Exam_1", "Final_Grade", "Curved Grade", "Letter Grade"]
     curved = eg.cell(row=2, column=len(hdr) - 1).value
-    assert curved.startswith("=IF(ISNUMBER(F2),ROUND(MIN(IF(Curve_Maximum=\"\",9E+99,Curve_Maximum),F2*Curve_Multiply+Curve_Add),2)")
+    assert curved == '=IF(ISNUMBER(F2),ROUND(Curve_Full_Score*(MAX(F2,0)/Curve_Full_Score)^Curve_Exponent,2),"")'
     assert "INDEX(Scale_Letters,MATCH(SUMPRODUCT(MAX((Scale_Minimum<=G2)" in eg.cell(row=2, column=len(hdr)).value
-    for nm in ("Curve_Add", "Curve_Multiply", "Curve_Maximum", "Scale_Letters", "Scale_Minimum", "Scale_Points"):
+    for nm in ("Curve_Exponent", "Curve_Full_Score", "Scale_Letters", "Scale_Minimum", "Scale_Points"):
         assert nm in wb.defined_names
     p = _panel(eg)
-    assert p["Average GPA"] and p["Letter"] and len(eg._charts) == 2
+    assert p["Average GPA"] and p["Letter"] and p["Stats of Final_Grade"] and p["Stats of Curved Grade"]
+    assert len(eg._charts) == 2   # histograms of the raw and the curved grade
     cached = openpyxl.load_workbook(io.BytesIO(data), data_only=True)["Exported Grades"]
     # Ann: 90 + 10/2 = 95 -> A ; Bob: 70.5 + 4 = 74.5 -> C
     assert [cached.cell(row=r, column=len(hdr)).value for r in (2, 3)] == ["A", "C"]
@@ -271,8 +280,7 @@ def test_curve_and_letters_recalculate_after_editing_the_inputs(tmp_path):
     eg = wb["Exported Grades"]
     p = _panel(eg)
     val = lambda label: eg.cell(row=p[label].row, column=p[label].column + 1)  # noqa: E731
-    val("Add points").value = 4
-    val("Multiply by").value = 1.02
+    val("Exponent").value = 0.9
     # move the B cutoff from 83 to 81 and add a new "B*" row in a spare line at 82
     b_row = [c for c in eg.iter_rows() for c in c if c.value == "B" and c.column == p["Letter"].column][0].row
     eg.cell(row=b_row, column=p["Letter"].column + 1).value = 81
@@ -285,7 +293,7 @@ def test_curve_and_letters_recalculate_after_editing_the_inputs(tmp_path):
     out = _recalc(path.read_bytes(), tmp_path)["Exported Grades"]
     scale = [(lt, (81 if lt == "B" else m), g) for lt, m, g in xr.DEFAULT_SCALE] + [("B*", 82.5, 3.1)]
     final = ge._round_half_up(res.values["Final_Grade"], 2)
-    exp_curved = ge._round_half_up(np.minimum(final * 1.02 + 4, 100), 2)
+    exp_curved = xr.power_curve(final, 0.9, 100, 2)
     hdr = table_header(out)
     got_c = [out.cell(row=r + 2, column=len(hdr) - 1).value for r in range(len(final))]
     got_l = [out.cell(row=r + 2, column=len(hdr)).value for r in range(len(final))]
@@ -295,6 +303,12 @@ def test_curve_and_letters_recalculate_after_editing_the_inputs(tmp_path):
     p2 = _panel(out)
     gpa = out.cell(row=p2["Average GPA"].row, column=p2["Average GPA"].column + 1).value
     assert gpa == pytest.approx(np.mean([xr.letter_for(v, scale)[2] for v in exp_curved]))
+    # stats of the curved grade follow the curve; stats of the raw grade don't
+    cur = p2["Stats of Curved Grade"]
+    assert out.cell(row=cur.row + 1, column=cur.column + 1).value == pytest.approx(exp_curved.mean())
+    raw = p2["Stats of Final_Grade"]
+    assert out.cell(row=raw.row + 1, column=raw.column + 1).value == pytest.approx(final.mean())
+    assert sum(_hist_counts(out, cur)) == len(final) and sum(_hist_counts(out, raw)) == len(final)
     counts = {out.cell(row=r, column=p2["Letter"].column).value: out.cell(row=r, column=p2["Letter"].column + 3).value
               for r in range(p2["Letter"].row + 1, p2["Letter"].row + 1 + len(xr.DEFAULT_SCALE) + 1)}
     assert sum(v for v in counts.values() if isinstance(v, (int, float))) == len(final)
