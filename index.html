@@ -30,7 +30,7 @@
         entrypoint: "app.py",
         requirements: ["openpyxl", "xlsxwriter"],
         files: Object.fromEntries(files.map((f) => [f, { url: "./" + f }])),
-        streamlitConfig: { "client.toolbarMode": "viewer" },
+        streamlitConfig: { "client.toolbarMode": "viewer", "browser.gatherUsageStats": false },
       },
       document.getElementById("root"),
     );
