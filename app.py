@@ -44,7 +44,9 @@ for k, v in DEFAULTS.items():
 
 def footer():
     st.divider()
-    st.caption("Grade Calculator · by Ryan Chen")
+    where = "inside this browser tab" if IN_BROWSER else "on this computer"
+    st.caption(f"Grade Calculator · by Ryan Chen  \n🔒 Your files never leave your computer: everything runs {where}, "
+               "and nothing you upload is sent to any server.")
 
 
 def finish():
