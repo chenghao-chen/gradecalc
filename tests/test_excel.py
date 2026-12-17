@@ -317,5 +317,4 @@ def test_letters_recalculate_after_editing_the_scale(tmp_path):
     counts = _letter_counts(out, p2)
     assert sum(v for v in counts.values() if isinstance(v, (int, float))) == len(final)
     assert counts["B*"] == exp_l.count("B*") and counts["B"] == exp_l.count("B")
-    most = out.cell(row=p2["Most common"].row, column=p2["Most common"].column + 1).value
-    assert exp_l.count(most) == max(exp_l.count(x) for x in set(exp_l))
+    assert "Most common" not in p2

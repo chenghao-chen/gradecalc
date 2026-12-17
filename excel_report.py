@@ -659,12 +659,7 @@ def _letters(wb, ws, n, headers, final_idx, final_name, final_vals, decimals, de
                          (count / len(fin_raw)) if count != "" and len(fin_raw) else "")
     graded = sum(1 for h in hits if h)
     gpa = (sum(h[2] for h in hits if h) / len(fin_raw)) if fin_raw.size else 0
-    counts = [cached_letters.count(lt) for lt, _, _ in DEFAULT_SCALE]
-    top_letter = DEFAULT_SCALE[counts.index(max(counts))][0] if any(counts) else ""
-    right = wb.add_format({"align": "right"})
     stats = [("Average GPA", f'=IFERROR(SUMPRODUCT({C},{points})/COUNT({raw_rng}),"")', two, float(gpa)),
-             ("Most common", f'=IF(MAX({C})=0,"",IFERROR(INDEX({letters},MATCH(MAX({C}),{C},0)),""))', right,
-              top_letter),
              ("Students", f"=SUM({C})", None, graded)]
     for i, (label, f, fmt, cv) in enumerate(stats, start=1):
         ws.write_string(top + i, sc, label, bold)
