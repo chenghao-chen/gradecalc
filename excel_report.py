@@ -230,13 +230,14 @@ def build_report(ds: ge.Dataset, res: ge.FormulaResult, formula: str, decimals: 
     lines = formula.replace("\r\n", "\n").split("\n")
     out = io.BytesIO()
     wb = xlsxwriter.Workbook(out, {"in_memory": True, "nan_inf_to_errors": True})
-    bold = wb.add_format({"bold": True, "bg_color": "#F3F3F3", "border": 1, "text_wrap": True, "valign": "top"})
-    head_in = wb.add_format({"bold": True, "bg_color": "#E8F0FE", "border": 1, "text_wrap": True, "valign": "top"})
-    head_res = wb.add_format({"bold": True, "bg_color": "#E6F4EA", "border": 1, "text_wrap": True, "valign": "top"})
-    section = wb.add_format({"bold": True, "font_size": 12})
-    title_fmt = wb.add_format({"bold": True, "font_size": 12, "font_name": "Consolas"})
-    blank_fill = wb.add_format({"bg_color": "#FFF2CC"})
-    res_fmt = wb.add_format({"bold": True, "bg_color": "#F4FBF6"})
+    # Plain styling: bold headers with a rule under them, no fills.
+    bold = wb.add_format({"bold": True, "bottom": 1, "text_wrap": True, "valign": "top"})
+    head_in = bold
+    head_res = bold
+    section = wb.add_format({"bold": True})
+    title_fmt = wb.add_format({"bold": True})
+    blank_fill = wb.add_format({"italic": True, "font_color": "#808080"})   # blank in the upload, counted as 0
+    res_fmt = wb.add_format({"bold": True})
     rounded = wb.add_format({"num_format": "0." + "0" * decimals if decimals else "0"})
     wrap = wb.add_format({"text_wrap": True, "valign": "top"})
     mono = wb.add_format({"font_name": "Consolas"})
@@ -404,7 +405,7 @@ def build_report(ds: ge.Dataset, res: ge.FormulaResult, formula: str, decimals: 
                 note = f"From {item.source} file, column: {item.column}"
                 if item.max_points is not None:
                     note += f"\nMax points: {_num(item.max_points)}"
-                ws.write_comment(1, col, note + "\nYellow: blank in the upload, counted as 0.", {"x_scale": 2})
+                ws.write_comment(1, col, note + "\nGrey italic: blank in the upload, counted as 0.", {"x_scale": 2})
                 raw = ds.scores[u].to_numpy(dtype=float)
                 for r in range(n):
                     ref = raw_ref(item.source, item.column, r)
@@ -503,7 +504,7 @@ def build_report(ds: ge.Dataset, res: ge.FormulaResult, formula: str, decimals: 
                          "sheets, to earlier calculation sheets or to Settings. Click a cell to see where it comes "
                          "from. Exported Grades holds the app's results as fixed values, so editing the calculation "
                          "sheets does not change it."),
-        ("Blank scores", "Blank in the uploaded file and counted as 0 (shown in yellow on the calculation sheets)."),
+        ("Blank scores", "Blank in the uploaded file and counted as 0 (grey italic on the calculation sheets)."),
         ("Rounding", f"Exported Grades is rounded to {decimals} decimal places (.5 rounds up). "
                      "The calculation sheets are not rounded."),
     ])
@@ -556,8 +557,9 @@ def _curve_and_letters(wb, ws, n, headers, final_idx, final_name, final_vals, de
     """Curved Grade and Letter Grade columns, plus an editable curve, letter scale, stats and charts."""
     name = ws.get_name()
     q = _q(name)
-    yellow = wb.add_format({"bg_color": "#FFF2CC", "border": 1, "border_color": "#BFBFBF"})
-    yellow_num = wb.add_format({"bg_color": "#FFF2CC", "border": 1, "border_color": "#BFBFBF", "num_format": "0.0"})
+    # Editable cells: blue text in a thin box (the usual spreadsheet convention for inputs).
+    yellow = wb.add_format({"font_color": "#0000FF", "border": 1, "border_color": "#BFBFBF"})
+    yellow_num = wb.add_format({"font_color": "#0000FF", "border": 1, "border_color": "#BFBFBF", "num_format": "0.0"})
     two = wb.add_format({"num_format": "0.00"})
     pct = wb.add_format({"num_format": "0%"})
     note = wb.add_format({"italic": True, "font_color": "#666666"})
@@ -577,7 +579,7 @@ def _curve_and_letters(wb, ws, n, headers, final_idx, final_name, final_vals, de
         return wanted
 
     # --- Curve inputs ---
-    ws.write_string(0, sc, "Curve (edit the yellow cells)", section)
+    ws.write_string(0, sc, "Curve", section)
     ws.write_string(1, sc, "Add points", bold)
     ws.write_number(1, sc + 1, 0, yellow)
     ws.write_string(2, sc, "Multiply by", bold)
@@ -592,7 +594,7 @@ def _curve_and_letters(wb, ws, n, headers, final_idx, final_name, final_vals, de
 
     # --- Letter scale (editable, with spare rows) ---
     top = 6
-    ws.write_string(top, sc, "Letter grades (edit the yellow cells; rows can be added in the empty ones)", section)
+    ws.write_string(top, sc, "Letter scale", section)
     ws.write_row(top + 1, sc, ["Letter", "Minimum", "Grade points", "Count", "Share"], bold)
     first, last = top + 2, top + 1 + len(DEFAULT_SCALE) + SPARE_SCALE_ROWS
     L, M, P, S = (f"${xl_col_to_name(sc + k)}${first + 1}:${xl_col_to_name(sc + k)}${last + 1}" for k in range(4))
@@ -624,6 +626,8 @@ def _curve_and_letters(wb, ws, n, headers, final_idx, final_name, final_vals, de
         ws.write_formula(r, sc + 4, f'=IF({cell}="","",{xl_col_to_name(sc + 3)}{r + 1}/COUNT({curved_rng}))',
                          pct, share)
 
+    ws.write_string(last + 1, sc, "Blue cells can be edited. Use the empty rows to add letters.", note)
+
     # --- Curved Grade and Letter Grade columns ---
     for r in range(n):
         row = r + 2
@@ -636,7 +640,7 @@ def _curve_and_letters(wb, ws, n, headers, final_idx, final_name, final_vals, de
                          f'*({mins}<>"")*{mins})),{mins},0)),""),"")', None, cached_letters[r])
 
     # --- Stats of the curved grade, average GPA ---
-    st_top = last + 2
+    st_top = last + 3
     ws.write_string(st_top, sc, "Summary of Curved Grade", section)
     fin = curved[np.isfinite(curved)]
     gpa = (sum(letter_for(v)[2] for v in fin if letter_for(v)) / len(fin)) if fin.size else 0
@@ -679,7 +683,7 @@ def _curve_and_letters(wb, ws, n, headers, final_idx, final_name, final_vals, de
     def bar_chart(title, cats, vals, x_name):
         ch = wb.add_chart({"type": "column"})
         ch.add_series({"name": "Students", "categories": cats, "values": vals,
-                       "fill": {"color": "#83C9FF"}, "border": {"none": True}, "gap": 30})
+                       "fill": {"color": "#4472C4"}, "border": {"none": True}, "gap": 50})
         ch.set_title({"name": title, "name_font": {"size": 12}})
         ch.set_legend({"none": True})
         ch.set_x_axis({"name": x_name})
