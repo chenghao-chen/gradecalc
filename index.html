@@ -25,11 +25,13 @@
     // Runs the same app.py as the desktop version, with Python in the browser (Pyodide via stlite).
     import { mount } from "https://cdn.jsdelivr.net/npm/@stlite/browser@1.14.0/build/stlite.js";
     const files = ["app.py", "grade_engine.py", "excel_report.py"];
+    // GitHub Pages lets browsers cache files for 10 minutes; ask for fresh copies so updates show right away.
+    const fresh = "?v=" + Date.now();
     mount(
       {
         entrypoint: "app.py",
         requirements: ["openpyxl", "xlsxwriter"],
-        files: Object.fromEntries(files.map((f) => [f, { url: "./" + f }])),
+        files: Object.fromEntries(files.map((f) => [f, { url: "./" + f + fresh }])),
         streamlitConfig: { "client.toolbarMode": "viewer", "browser.gatherUsageStats": false },
       },
       document.getElementById("root"),
